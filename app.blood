@@ -1,0 +1,366 @@
+namespace bird
+
+@derive(Copy, Eq)
+pub enum PromptKind {
+    Open, OpenOther, Copy, Move, Mkdir, Chmod, Filter, Goto, Buffer, BufferOther, KillBuffer,
+    Command, Confirm, MarkRegex, FlagRegex, UnmarkRegex, RenameRegex, Replacement,
+    WhereMark, WhereFlag, WhereUnmark, Search, SearchBack, Contents, Program, AsyncProgram, ShellProgram, ShellConfirm, OpenWith, Bookmark, Jump, JumpOther, DeleteBookmark, ConflictRename, Theme, Style,
+}
+
+pub struct Prompt {
+    kind: PromptKind,
+    label: str,
+    input: str,
+    cursor: u64,
+    search_origin: u64 = 0,
+}
+
+pub struct Location { path: str, line: u64 = 0 }
+
+pub struct TextBuffer {
+    title: str,
+    lines: Vec<str>,
+    locations: Map<u64, Location> = Map.new(),
+}
+
+pub struct Pane {
+    dir: u64,
+    text: Option<TextBuffer> = .None,
+    text_point: u64 = 0,
+    text_top: u64 = 0,
+}
+
+pub struct App {
+    dirs: Vec<Directory>,
+    texts: Map<str, TextBuffer> = Map.new(),
+    panes: Vec<Pane>,
+    focus: u64 = 0,
+    windows: Vec<Window> = [.Leaf { pane: 0 }],
+    prompt: Option<Prompt> = .None,
+    plan: Vec<Change> = Vec.new(),
+    plan_point: u64 = 0,
+    plan_top: u64 = 0,
+    undo: Vec<Vec<Change>> = Vec.new(),
+    prefix: str = "",
+    message: str = "",
+    messages: Vec<str> = Vec.new(),
+    pattern: str = "",
+    shell_script: str = "",
+    return_to_edit: bool = false,
+    editing: bool = false,
+    names: Vec<str> = Vec.new(),
+    edit_point: u64 = 0,
+    edit_cursor: u64 = 0,
+    bookmarks: Map<str, str> = Map.new(),
+    visits: Map<str, u64> = Map.new(),
+    history: Vec<str> = Vec.new(),
+    history_at: u64 = 0,
+    quit: bool = false,
+    quit_directory: bool = false,
+    launch: Vec<str> = Vec.new(),
+    async_cmd: Option<std.sys.Command> = .None,
+    process_live: bool = false,
+    cancel_process: bool = false,
+    config: Config,
+    page: u64 = 12,
+}
+
+pub fn App.new(move dir: Directory, move config: Config) -> App {
+    let dirs = Vec.new<Directory>()
+    dirs.push(move dir)
+    App { dirs: move dirs, panes: [Pane { dir: 0 }], config: move config }
+}
+
+pub fn App.dir(app: App) -> view Directory from { app } {
+    app.dirs[app.panes[app.focus].dir]
+}
+
+pub fn App.tell(mut app: App, msg: str) {
+    app.message = msg.clone()
+    app.messages.push(msg.clone())
+}
+
+pub fn App.ask(mut app: App, kind: PromptKind, label: str, input: str = "") {
+    let origin = if kind == .Search || kind == .SearchBack { app.search_point() } else { 0 }
+    app.prompt = .Some(Prompt { kind, label: label.clone(), input: input.clone(),
+        cursor: input.len(), search_origin: origin })
+    if kind == .Search || kind == .SearchBack { app.message = "" }
+    app.history_at = app.history.len()
+}
+
+pub fn App.show_text(mut app: App, title: str, move lines: Vec<str>) {
+    let text = TextBuffer { title: title.clone(), lines: move lines }
+    app.texts.insert(title.clone(), text.clone())
+    app.panes[app.focus].text = .Some(move text)
+    app.panes[app.focus].text_point = 0
+    app.panes[app.focus].text_top = 0
+}
+
+pub fn App.find_dir(mut app: App, path: str) needs { UnixFiles, std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let resolved = resolve_path(path)?
+    let limit = app.dirs.len()
+    let i = 0u64
+    while i < limit {
+        if app.dirs[i].path == resolved {
+            app.dirs[i].reload()?
+            app.panes[app.focus] = Pane { dir: i }
+            app.record_visit()
+            if !app.dir().scanning() { app.refresh_git() }
+            return
+        }
+        i += 1
+    }
+    let dir = Directory.open(resolved)?
+    dir.hidden = app.config.hidden
+    dir.dirs_first = app.config.dirs_first
+    dir.sort = app.config.sort
+    dir.reverse = app.config.reverse
+    dir.rebuild("")
+    app.dirs.push(move dir)
+    app.panes[app.focus] = Pane { dir: limit }
+    app.record_visit()
+    if !app.dir().scanning() { app.refresh_git() }
+}
+
+pub fn App.visit(mut app: App, path: str, preview: bool)
+    needs { UnixFiles, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if preview {
+        app.show_text(show_path(path), preview_lines(path)?)
+        return
+    }
+    let stat = std.sys.Fs.stat_follow_os(os_path(path))?
+    if stat.kind == .Dir {
+        app.find_dir(path)?
+    } else if stat.kind == .File {
+        app.open_file(path, 0)?
+    } else { app.tell("Only regular files and directories can be visited") }
+}
+
+pub fn App.back(mut app: App) needs { UnixFiles, std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = app.dir().path.clone()
+    app.find_dir(parent(path))?
+    let _ = app.dirs[app.panes[app.focus].dir].select(path)
+}
+
+pub fn App.begin_plan(mut app: App, move changes: Vec<Change>) {
+    if changes.is_empty() { app.tell("No files selected"); return }
+    app.plan = move changes
+    app.plan_point = 0
+    app.plan_top = 0
+    app.message = ""
+}
+
+pub fn App.execute_plan(mut app: App)
+    needs { std.sys.Clock, std.os.Libc, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let completed = Vec.new<Change>()
+    let failures = 0u64
+    let count = 0u64
+    let scheduled = schedule_changes(app.plan)
+    let point = app.dir().current().path.clone()
+    for change in scheduled {
+        let backup = try { change.backup_target()? } catch {
+            std.sys.IoError { kind, path } => {
+                app.messages.push("Could not back up destination: $kind $path")
+                failures += 1
+                continue
+            },
+        }
+        let before = completed.len()
+        let prior_failures = failures
+        if backup is .Some(entry) { completed.push(entry.clone()) }
+        try {
+            let inverse = change.apply()?
+            if move inverse is .Some(entry) { completed.push(move entry) }
+            if change.action == .Move {
+                app.follow_move(change.source, change.target)
+                if point == change.source { point = change.target.clone() }
+            } else if change.action == .Trash || change.action == .Delete {
+                let index = app.panes[app.focus].dir
+                let _ = app.dirs[index].marks.remove(change.source)
+            }
+            if !basename(change.target).starts_with(".bird-rename-") { count += 1 }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                app.messages.push("${label(change.action)} failed: $kind $path")
+                failures += 1
+            },
+            std.sys.Nonzero { output } => {
+                app.messages.push(output.stderr.clone())
+                failures += 1
+            },
+        }
+        if completed.len() == before + 1 && backup.is_some() && failures > prior_failures {
+            let .Some(entry) = backup else { continue }
+            let restored = try { entry.undo()?; true } catch {
+                std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+            }
+            if restored { let _ = completed.try_remove(before) }
+        }
+    }
+    app.plan.clear()
+    app.return_to_edit = false
+    if !completed.is_empty() {
+        app.undo.push(move completed)
+        app.save_state()?
+    }
+    app.dirs[app.panes[app.focus].dir].reload()?
+    let _ = app.dirs[app.panes[app.focus].dir].select(point)
+    app.refresh_git()
+    if failures == 0 { app.tell("$count completed") }
+    else {
+        let detail = app.messages[app.messages.len() - 1].clone()
+        app.tell("$count completed, $failures failed. $detail")
+    }
+}
+
+pub fn App.undo_last(mut app: App)
+    needs { std.sys.Clock, std.os.Libc, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if app.undo.is_empty() { app.tell("Nothing to undo"); return }
+    let group = app.undo.pop() ?? Vec.new<Change>()
+    let failures = Vec.new<Change>()
+    let count = group.len()
+    while !group.is_empty() {
+        let change = group.pop() ?? Change { action: .Delete }
+        let ok = try { change.undo()?; true } catch {
+            std.sys.IoError { kind, path } => { app.messages.push("Undo failed: $kind $path"); false },
+            std.sys.Nonzero { output } => { app.messages.push(output.stderr.clone()); false },
+        }
+        if !ok { failures.push(move change) }
+        else if change.action == .Move { app.follow_move(change.source, change.target) }
+    }
+    let failed = failures.len()
+    if failed > 0 {
+        let remaining = Vec.new<Change>()
+        while !failures.is_empty() { remaining.push(failures.pop() ?? Change { action: .Delete }) }
+        app.undo.push(move remaining)
+    }
+    app.save_state()?
+    app.dirs[app.panes[app.focus].dir].reload()?
+    app.refresh_git()
+    app.tell("Undo: ${count - failed} completed, $failed failed")
+}
+
+pub fn split_words(input: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    let word = ""
+    let quote = std.text.Char(0u32)
+    let escaped = false
+    let started = false
+    for code in input.chars() {
+        if escaped {
+            std.text.push_char(mut word, code)
+            escaped = false
+        } else if code == 92u32 && quote != 39u32 {
+            escaped = true
+            started = true
+        } else if quote != 0 {
+            if quote == code { quote = std.text.Char(0u32) } else { std.text.push_char(mut word, code) }
+        } else if code == 34u32 || code == 39u32 {
+            quote = code
+            started = true
+        } else if code == 32u32 || code == 9u32 {
+            if started { args.push(word.clone()); word = ""; started = false }
+        } else {
+            started = true
+            std.text.push_char(mut word, code)
+        }
+    }
+    if escaped || quote != 0 { return Vec.new() }
+    if started { args.push(move word) }
+    args
+}
+
+pub fn App.program(mut app: App, input: str, open_with: bool, background: bool = false)
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let argv = split_words(input)
+    if argv.is_empty() { app.tell("Enter a program and optional arguments"); return }
+    if argv.contains("?") && !background && !open_with {
+        let template = Vec.new<str>()
+        for word in argv { template.push(if word == "?" { "{file}" } else { word.clone() }) }
+        app.template(template, false, true)?
+        return
+    }
+    let items = app.dir().targets(.Selected, true)
+    let cmd = std.sys.command(argv[0])
+    std.sys.in_dir(mut cmd, app.dir().path)
+    let used = false
+    let i = 1u64
+    while i < argv.len() {
+        if argv[i] == "*" || argv[i] == "{files}" {
+            for item in items { std.sys.arg(mut cmd, item.path) }
+            used = true
+        } else { std.sys.arg(mut cmd, argv[i]) }
+        i += 1
+    }
+    if !used {
+        for item in items { std.sys.arg(mut cmd, item.path) }
+    }
+    if open_with {
+        argv.clear()
+        argv.push(cmd.program.clone())
+        for arg in cmd.args { argv.push(arg.clone()) }
+        app.launch = move argv
+        return
+    }
+    if background && !command_has_raw(cmd) {
+        if app.process_live { app.tell("A process is already running"); return }
+        app.async_cmd = .Some(move cmd)
+        app.show_text("*Shell Command Output*", ["Running…"])
+        return
+    }
+    let output = try { run_lossless(cmd)? } catch { std.sys.Nonzero { output } => move output, _ => ? }
+    let body = "${output.stdout}\n${output.stderr}"
+    app.show_text("*Shell Command Output*", body.lines())
+    if background { app.tell("Ran in the foreground to preserve raw filename bytes") }
+}
+
+
+pub fn App.follow_move(mut app: App, source: str, target: str) {
+    let i = 0u64
+    while i < app.dirs.len() {
+        if app.dirs[i].marks.remove(source) is .Some(mark) { app.dirs[i].marks.insert(target.clone(), mark) }
+        i += 1
+    }
+}
+
+
+pub fn App.kill_buffer(mut app: App, requested: str) needs { std.os.Libc } {
+    if app.texts.remove(requested).is_some() {
+        let i = 0u64
+        while i < app.panes.len() {
+            if app.panes[i].text is .Some(text) && text.title == requested { app.panes[i].text = .None }
+            i += 1
+        }
+        return
+    }
+    let i = 0u64
+    while i < app.dirs.len() {
+        let name = app.dirs[i].path
+        if name == requested || basename(name) == requested {
+            if app.dirs.len() == 1 { app.quit = true; return }
+            app.dirs[i].close_scan()
+            let _ = app.dirs.try_remove(i)
+            let pane = 0u64
+            while pane < app.panes.len() {
+                let bound = app.panes[pane].dir
+                if bound == i { app.panes[pane].dir = if i == 0 { 0 } else { i - 1 } }
+                else if bound > i { app.panes[pane].dir -= 1 }
+                pane += 1
+            }
+            return
+        }
+        i += 1
+    }
+    app.tell("No matching buffer")
+}
+
+pub fn App.buffer_name(app: App) -> str {
+    if app.panes[app.focus].text is .Some(text) { text.title.clone() }
+    else { app.dir().path.clone() }
+}
+
+
+pub fn App.close_scans(mut app: App) needs { std.os.Libc } {
+    let i = 0u64
+    while i < app.dirs.len() { app.dirs[i].close_scan(); i += 1 }
+}

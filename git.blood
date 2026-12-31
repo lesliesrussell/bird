@@ -1,0 +1,68 @@
+namespace bird
+
+pub struct GitInfo {
+    branch: str = "",
+    marks: Map<str, str> = Map.new(),
+}
+
+fn git_command(cwd: str) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.arg(mut cmd, "--no-optional-locks")
+    cmd.timeout_ns = 250000000
+    cmd
+}
+
+pub fn git_info(cwd: str) -> GitInfo needs { std.sys.Process } {
+    let root_cmd = git_command(cwd)
+    std.sys.arg(mut root_cmd, "rev-parse")
+    std.sys.arg(mut root_cmd, "--show-toplevel")
+    let root = try { std.sys.Process.run(root_cmd)?.stdout.trim() } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return GitInfo {},
+    }
+    let cmd = git_command(root)
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--porcelain=v1")
+    std.sys.arg(mut cmd, "--branch")
+    std.sys.arg(mut cmd, "-z")
+    std.sys.arg(mut cmd, "--untracked-files=normal")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return GitInfo {},
+    }
+    parse_git(root, out.stdout)
+}
+
+pub fn parse_git(root: str, output: str) -> GitInfo {
+    let info = GitInfo {}
+    let skip = false
+    for record in output.split("\0") {
+        if skip { skip = false; continue }
+        if record.starts_with("## ") {
+            info.branch = record[3..record.len()].clone()
+            continue
+        }
+        if record.len() < 4 || record.byte(2) != 32u8 { continue }
+        let mark = record[0..2].clone()
+        let path = record[3..record.len()].clone()
+        let full = std.path.normalize(std.path.join(root, path))
+        let dir = parent(full)
+        while dir != root && dir != "/" {
+            let _ = info.marks.lookup(dir) ?? put_git_mark(mut info.marks, dir, mark)
+            dir = parent(dir)
+        }
+        info.marks.insert(full, mark.clone())
+        skip = mark.contains("R") || mark.contains("C")
+    }
+    info
+}
+
+fn put_git_mark(mut marks: Map<str, str>, path: str, mark: str) -> str {
+    marks.insert(path.clone(), mark.clone())
+    mark.clone()
+}
+
+pub fn App.refresh_git(mut app: App) needs { std.sys.Process } {
+    let index = app.panes[app.focus].dir
+    let path = app.dir().path.clone()
+    app.dirs[index].git = if app.config.git_enabled { git_info(path) } else { GitInfo {} }
+}

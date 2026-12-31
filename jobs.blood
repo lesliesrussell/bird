@@ -1,0 +1,91 @@
+namespace bird
+
+pub struct Job {
+    child: std.sys.IoChild,
+    output: std.bytes.Bytes,
+    limited: bool = false,
+}
+
+pub fn spawn_job(cmd: std.sys.Command) -> Job needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    })?
+    Job { child: move child, output: std.bytes.Bytes.new() }
+}
+
+fn App.job_output(mut app: App, bytes: std.bytes.Bytes, limited: bool, status: str) {
+    let i = 0u64
+    while i < app.panes.len() {
+        if app.panes[i].text is .Some(text) && text.title == "*Shell Command Output*" {
+            let point = app.panes[i].text_point
+            let decoded = if bytes.is_empty() { "" } else {
+                let owned = std.bytes.Bytes.new()
+                owned.push_bytes(bytes.view_of())
+                std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move owned))
+            }
+            let lines = decoded.lines()
+            if limited { lines.push("[Output truncated]") }
+            if status != "" { lines.push(status.clone()) }
+            let at = if lines.is_empty() { 0 } else { std.num.min(point, lines.len() - 1) }
+            app.panes[i].text = .Some(TextBuffer {
+                title: "*Shell Command Output*", lines: move lines,
+            })
+            app.panes[i].text_point = at
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn poll_job(move job: Job, mut app: App) -> Option<Job> needs { std.sys.Process } {
+    if app.cancel_process {
+        job.child.abort()
+        app.cancel_process = false
+        app.process_live = false
+        app.job_output(job.output, job.limited, "Process cancelled")
+        app.tell("Process cancelled")
+        return .None
+    }
+    let chunk = std.bytes.Bytes.new()
+    let n = try { job.child.read_stdout_within(mut chunk, 0)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Some(move job),
+        std.sys.IoError { kind, path } => {
+            job.child.abort()
+            app.process_live = false
+            app.tell("$kind $path")
+            return .None
+        },
+    }
+    if n > 0 {
+        let room = 1048576u64 - job.output.len()
+        let take = std.num.min(room, chunk.len())
+        let data = chunk.view_of()
+        job.output.push_bytes(data[0..take])
+        if take < chunk.len() { job.limited = true }
+        if take > 0 { app.job_output(job.output, job.limited, "") }
+        return .Some(move job)
+    }
+    let exit = try { job.child.try_wait()? } catch {
+        std.sys.IoError { kind, path } => {
+            job.child.abort()
+            app.process_live = false
+            app.tell("$kind $path")
+            return .None
+        },
+    }
+    if exit is .Some(status) {
+        let _ = try job.child.close_exit()
+        app.process_live = false
+        app.job_output(job.output, job.limited, "Process exited: $status")
+        app.tell("Process exited: $status")
+        return .None
+    }
+    .Some(move job)
+}
+
+pub fn stop_job(move job: Option<Job>) needs { std.sys.Process } {
+    match move job {
+        .Some(Job { child, .. }) => child.abort(),
+        .None => (),
+    }
+}

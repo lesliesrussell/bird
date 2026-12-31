@@ -1,0 +1,50 @@
+namespace bird
+
+@derive(std.Json)
+pub struct SavedState {
+    bookmarks: Map<str, str> = Map.new(),
+    history: Vec<str> = Vec.new(),
+    undo: Vec<Vec<Change>> = Vec.new(),
+    visits: Map<str, u64> = Map.new(),
+}
+
+pub fn state_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? std.path.join(home, ".local/state")
+    std.sys.Env.var("BIRD_STATE_DIR") ?? (std.sys.Env.var("DIRED_STATE_DIR") ?? std.path.join(base, "bird"))
+}
+
+pub fn App.load_state(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.path.join(state_root(), "state.json")
+    let saved = try { std.json.decode<SavedState>(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { app.tell("Could not read state: $kind $path") }
+            return
+        },
+        std.Malformed {} | std.json.Bad { .. } => { app.tell("Invalid state file: $path"); return },
+    }
+    match move saved {
+        SavedState { bookmarks, history, undo, visits } => {
+            app.bookmarks = move bookmarks
+            if app.config.persist_history { app.history = move history }
+            app.undo = move undo
+            app.visits = move visits
+        },
+    }
+}
+
+pub fn App.save_state(app: App) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = state_root()
+    std.sys.Fs.make_dir_all(dir)?
+    let history = if app.config.persist_history { app.history.slice(
+        if app.history.len() > 500 { app.history.len() - 500 } else { 0 }, app.history.len()) } else { Vec.new<str>() }
+    let saved = SavedState { bookmarks: app.bookmarks.clone(), history: move history,
+        undo: app.undo.clone(), visits: app.visits.clone() }
+    std.sys.write_text(std.path.join(dir, "state.json"), std.json.encode<SavedState>(saved))?
+}
+
+pub fn App.record_visit(mut app: App) {
+    let path = app.dir().path.clone()
+    let times = app.visits.lookup(path) ?? 0
+    app.visits.insert(move path, times + 1)
+}

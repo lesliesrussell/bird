@@ -1,0 +1,325 @@
+namespace bird
+
+@derive(Eq, Copy)
+pub enum Mark { None, Selected, Delete }
+
+@derive(Eq, Copy)
+pub enum Sort { Name, Natural, Size, Time, Extension }
+
+pub struct Entry {
+    name: str,
+    path: str,
+    kind: std.sys.FileKind,
+    size: u64 = 0,
+    mode: u16 = 0,
+    modified: i64 = 0,
+    inode: u64 = 0,
+    device: u64 = 0,
+    depth: u64 = 0,
+}
+
+pub struct Directory {
+    path: str,
+    git: GitInfo = GitInfo {},
+    entries: Vec<Entry>,
+    visible: Vec<u64>,
+    marks: Map<str, Mark> = Map.new(),
+    expanded: Set<str> = Set.new(),
+    point: u64 = 0,
+    top: u64 = 0,
+    hidden: bool = false,
+    filter: str = "",
+    sort: Sort = .Name,
+    reverse: bool = false,
+    dirs_first: bool = true,
+    scan_fd: i32 = -1,
+    scan_cursor: std.os.DirCursor = std.os.DirCursor.new(),
+    scan_bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    scan_select: str = "",
+
+}
+
+pub fn parent(path: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound {} => "/" }
+}
+
+pub fn basename(path: str) -> str {
+    try { std.path.file_name(path)? } catch { std.NotFound {} => path.clone() }
+}
+
+pub fn input_path(base: str, input: str) -> str needs { std.sys.Env } {
+    if input == "~" || input.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? base.clone()
+        if input == "~" { return home }
+        return std.path.join(home, input[2..input.len()].clone())
+    }
+    if input.starts_with("/") { return input.clone() }
+    std.path.join(base, input)
+}
+
+pub fn read_entry(path: str, name: str) -> Entry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_os(os_path(path))?
+    Entry { name: name.clone(), path: path.clone(), kind: st.kind, size: st.len,
+        mode: st.mode, modified: st.modified.ns, inode: st.inode, device: st.dev }
+}
+
+pub fn extension(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() < 2 || (parts.len() == 2 && name.starts_with(".")) { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+fn compare(a: Entry, b: Entry, sort: Sort, reverse: bool, dirs_first: bool) -> Ordering {
+    if dirs_first && (a.kind == .Dir) != (b.kind == .Dir) {
+        if a.kind == .Dir { return .Less }
+        return .Greater
+    }
+    let order = match sort {
+        .Size => b.size.cmp(a.size),
+        .Time => b.modified.cmp(a.modified),
+        .Extension => extension(a.name).cmp(extension(b.name)),
+        .Natural => natural_order(a.name, b.name),
+        .Name => Ordering.Equal,
+    }
+    let order = if order == .Equal { a.name.cmp(b.name) } else { order }
+    if reverse {
+        return match order { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+    }
+    order
+}
+
+pub fn Directory.open(path: str) -> Directory needs { std.sys.Fs, std.os.Libc, UnixFiles } fails { std.sys.IoError } {
+    let resolved = resolve_path(path)?
+    let dir = Directory { path: move resolved, entries: Vec.new(), visible: Vec.new() }
+    dir.reload()?
+    dir
+}
+
+pub fn Directory.current(dir: Directory) -> view Entry from { dir } {
+    dir.entries[dir.visible[dir.point]]
+}
+
+pub fn Directory.select(mut dir: Directory, path: str) -> bool {
+    let i = 0u64
+    while i < dir.visible.len() {
+        if dir.entries[dir.visible[i]].path == path {
+            dir.point = i
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn Directory.reload(mut dir: Directory) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let selected = if dir.visible.is_empty() { "" } else { dir.current().path.clone() }
+    dir.close_scan()
+    let raw = os_path(dir.path)
+    let fd = try { std.os.DirFd.open_dir_bytes(raw.view_of())? }
+        catch { std.os.Errno { code } => fail std.sys.io_of(code, show_path(dir.path)) }
+    dir.entries = [Entry { name: "..", path: parent(dir.path), kind: .Dir }]
+    dir.visible = [0u64]
+    dir.point = 0
+    dir.top = 0
+    dir.scan_fd = fd.into_raw()
+    dir.scan_cursor = std.os.DirCursor.new()
+    dir.scan_select = selected.clone()
+    dir.scan_batch(128)?
+    if dir.scanning() { dir.rebuild(selected) }
+
+}
+
+pub fn Directory.rebuild(mut dir: Directory, selected: str) {
+    let sort = dir.sort
+    let reverse = dir.reverse
+    let dirs_first = dir.dirs_first
+    // The synthetic parent always occupies the first row.
+    dir.entries.sort_by(|a, b| {
+        if a.name == ".." { if b.name == ".." { .Equal } else { .Less } }
+        else if b.name == ".." { .Greater }
+        else { compare(a, b, sort, reverse, dirs_first) }
+    })
+    if dir.expanded.is_empty() {
+        let visible: Vec<u64> = [0u64]
+        let i = 1u64
+        while i < dir.entries.len() {
+            let name = dir.entries[i].name
+            if (dir.hidden || !name.starts_with(".")) && name.contains(dir.filter) { visible.push(i) }
+            i += 1
+        }
+        dir.visible = move visible
+        dir.point = std.num.min(dir.point, dir.visible.len() - 1)
+        let _ = dir.select(selected)
+        return
+    }
+    let by_path = Map.new<str, u64>()
+    let children = Vec.new<Vec<u64>>()
+    let i = 0u64
+    while i < dir.entries.len() {
+        if i > 0 { by_path.insert(dir.entries[i].path.clone(), i) }
+        children.push(Vec.new())
+        i += 1
+    }
+    i = 1
+    while i < dir.entries.len() {
+        let owner = by_path.lookup(parent(dir.entries[i].path)) ?? 0
+        children[owner].push(i)
+        i += 1
+    }
+    let visible = Vec.new<u64>()
+    visible.push(0)
+    append_visible(dir, children, 0, mut visible)
+    dir.visible = move visible
+    dir.point = std.num.min(dir.point, dir.visible.len() - 1)
+    let _ = dir.select(selected)
+}
+
+pub fn Directory.mark_at(dir: Directory, path: str) -> Mark {
+    dir.marks.lookup(path) ?? .None
+}
+
+pub fn Directory.mark_point(mut dir: Directory, mark: Mark) {
+    let item = dir.current()
+    if item.name != ".." {
+        let path = item.path.clone()
+        if mark == .None { let _ = dir.marks.remove(path) }
+        else { dir.marks.insert(move path, mark) }
+    }
+}
+
+pub fn Directory.targets(dir: Directory, mark: Mark, fallback: bool) -> Vec<Entry> {
+    let entries = Vec.new<Entry>()
+    for item in dir.entries {
+        if item.name != ".." && dir.mark_at(item.path) == mark {
+            entries.push(Entry { name: item.name.clone(), path: item.path.clone(), kind: item.kind,
+                size: item.size, mode: item.mode, modified: item.modified, inode: item.inode, device: item.device, depth: item.depth })
+        }
+    }
+    if entries.is_empty() && fallback && dir.current().name != ".." {
+        let item = dir.current()
+        entries.push(Entry { name: item.name.clone(), path: item.path.clone(), kind: item.kind,
+            size: item.size, mode: item.mode, modified: item.modified, inode: item.inode, device: item.device, depth: item.depth })
+    }
+    entries
+}
+
+pub fn Directory.step(mut dir: Directory, amount: i64) {
+    dir.scan_select = ""
+    dir.point = std.num.clamp(dir.point.to_i64() + amount, 0i64, (dir.visible.len() - 1).to_i64()).to_u64()
+}
+
+fn append_subdir(path: str, expanded: Set<str>, depth: u64, mut entries: Vec<Entry>)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for item in list_paths(path)? {
+        let full = std.path.join(path, item.key)
+        try {
+            let entry = read_entry(full, item.name)?
+            entry.depth = depth
+            let descend = entry.kind == .Dir && expanded.contains(full) && depth < 64u64
+            entries.push(move entry)
+            if descend { append_subdir(full, expanded, depth + 1, mut entries)? }
+        } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+pub fn Directory.scanning(dir: Directory) -> bool { dir.scan_fd >= 0 }
+
+pub fn Directory.close_scan(mut dir: Directory) needs { std.os.Libc } {
+    if dir.scan_fd < 0 { return }
+    std.os.DirFd.from_raw(dir.scan_fd).close_quiet()
+    dir.scan_fd = -1
+    dir.scan_bytes.clear()
+}
+
+fn scan_names(mut dir: Directory, count: u64) -> bool needs { std.sys.Fs, std.os.Libc }
+    fails { std.os.Errno } {
+    let fd = std.os.DirFd.from_raw(dir.scan_fd)
+    defer { let _ = fd.into_raw() }
+    let i = 0u64
+    let deadline = std.perf.now_ns() + 4000000u64
+    while i < count && (i == 0 || std.perf.now_ns() < deadline) {
+        let .Some(item) = dir.scan_cursor.next(fd, mut dir.scan_bytes, 32768)? else { return true }
+        i += 1
+        let raw = dir.scan_bytes.view_of()[item.name_off..item.name_off + item.name_len]
+        let key = encode_component(raw)
+        let name = show_path(key)
+        let path = std.path.join(dir.path, key)
+        try {
+            let entry = read_entry(path, name)?
+            let descend = entry.kind == .Dir && dir.expanded.contains(path)
+            let at = dir.entries.len()
+            dir.entries.push(move entry)
+            if (dir.hidden || !name.starts_with(".")) && (name.contains(dir.filter) || descend) {
+                dir.visible.push(at)
+                if dir.scan_select == path {
+                    dir.point = dir.visible.len() - 1
+                    dir.scan_select = ""
+                }
+            }
+            if descend { append_subdir(path, dir.expanded, 1, mut dir.entries)? }
+        } catch { std.sys.IoError { .. } => () }
+    }
+    false
+}
+
+pub fn Directory.scan_batch(mut dir: Directory, count: u64)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !dir.scanning() { return }
+    let done = try { scan_names(mut dir, count)? } catch {
+        std.os.Errno { code } => {
+            dir.close_scan()
+            fail std.sys.io_of(code, show_path(dir.path))
+        },
+    }
+    if done {
+        dir.close_scan()
+        let selected = if dir.scan_select == "" { dir.current().path.clone() } else { dir.scan_select.clone() }
+        dir.scan_select = ""
+        dir.rebuild(selected)
+    }
+}
+
+pub fn Directory.finish_scan(mut dir: Directory) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    while dir.scanning() { dir.scan_batch(512)? }
+}
+
+fn append_visible(dir: Directory, children: Vec<Vec<u64>>, owner: u64, mut result: Vec<u64>) {
+    for i in children[owner] {
+        let name = dir.entries[i].name
+        if (dir.hidden || !name.starts_with(".")) && (name.contains(dir.filter) || !children[i].is_empty()) {
+            result.push(i)
+            if !children[i].is_empty() { append_visible(dir, children, i, mut result) }
+        }
+    }
+}
+
+fn digit(byte: u8) -> bool { byte >= 48u8 && byte <= 57u8 }
+
+pub fn natural_order(a: str, b: str) -> Ordering {
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() && j < b.len() {
+        let x = a.byte(i)
+        let y = b.byte(j)
+        if digit(x) && digit(y) {
+            let end_a = i
+            let end_b = j
+            while end_a < a.len() && digit(a.byte(end_a)) { end_a += 1 }
+            while end_b < b.len() && digit(b.byte(end_b)) { end_b += 1 }
+            while i < end_a && a.byte(i) == 48u8 { i += 1 }
+            while j < end_b && b.byte(j) == 48u8 { j += 1 }
+            let width = (end_a - i).cmp(end_b - j)
+            if width != .Equal { return width }
+            let order = a[i..end_a].cmp(b[j..end_b])
+            if order != .Equal { return order }
+            i = end_a
+            j = end_b
+        } else {
+            let order = x.cmp(y)
+            if order != .Equal { return order }
+            i += 1
+            j += 1
+        }
+    }
+    (a.len() - i).cmp(b.len() - j)
+}

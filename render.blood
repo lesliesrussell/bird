@@ -1,0 +1,221 @@
+namespace bird
+
+fn paint(mut grid: terminal.Grid, x: u64, y: u64, width: u64, text: str, style: terminal.Style) {
+    if width == 0 { return }
+    if style.bg != .Default {
+        terminal.clear_rect(mut grid, ui.tokens.Area.new(x.to_u16(), y.to_u16(), width.to_u16(), 1), style)
+    }
+    let safe = terminal.sanitize_visible(text)
+    let _ = terminal.put_str_clipped(mut grid, x, y, width, safe, style)
+}
+
+fn ink(color: u8, mono: bool, attr: terminal.Attr = terminal.ATTR_NONE) -> terminal.Style {
+    terminal.Style { fg: if mono { .Default } else { .Ansi { idx: color } }, bg: .Default, attr }
+}
+
+fn mode_text(item: Entry) -> str {
+    let result = match item.kind { .Dir => "d", .Symlink => "l", .File => "-", .Other => "?" }
+    let bit = 9u16
+    while bit > 0 {
+        bit -= 1
+        if item.mode & (1u16 << bit) == 0 { result.push("-") }
+        else { result.push(match bit % 3u16 { 2u16 => "r", 1u16 => "w", _ => "x" }) }
+    }
+    result
+}
+
+fn entry_text(dir: Directory, item: Entry, selected: bool, config: Config, width: u64) -> str {
+    let pointer = if selected { glyph(config, "focused", ">") } else { " " }
+    let mark = match dir.mark_at(item.path) { .None => " ", .Selected => glyph(config, "marked", "*"), .Delete => glyph(config, "flagged", "D") }
+    let suffix = match item.kind { .Dir => "/", .Symlink => "@", _ => "" }
+    if item.name == ".." { return "$pointer   ../" }
+    let indent = ""
+    let depth = 0u64
+    while depth < item.depth { indent.push("  "); depth += 1 }
+    let out = "$pointer $mark "
+    if config.style != "minimal" && width >= 36 {
+        for column in config.columns {
+            match column {
+                "git" if dir.git.branch != "" => {
+                    let value = dir.git.marks.lookup(item.path) ?? "  "
+                    out.push("$value ")
+                },
+                "permissions" => out.push("${mode_text(item)} "),
+                "size" => {
+                    std.text.push_u64_pad_start(mut out, item.size, 10, std.text.Char(32u32))
+                    out.push(" ")
+                },
+                "mtime" if width >= 64 => {
+                    let stamp = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: item.modified }), "%Y-%m-%d %H:%M")
+                    out.push("$stamp ")
+                },
+                _ => (),
+            }
+        }
+    }
+    let icons = config.icons ?? (config.style == "rich")
+    let icon = if icons {
+        match item.kind {
+            .Dir => glyph(config, "icon_dir", "▸"), .Symlink => glyph(config, "icon_symlink", "@"),
+            .File if item.mode & 73u16 != 0 => glyph(config, "icon_exec", "*"),
+            .File => glyph(config, "icon_file", "·"), _ => glyph(config, "icon_special", "?"),
+        }
+    } else { "" }
+    if icon != "" { out.push("$indent$icon ${item.name}$suffix") }
+    else { out.push("$indent${item.name}$suffix") }
+    out
+}
+
+fn view_top(offset: u64, point: u64, height: u64) -> u64 {
+    if height == 0 || point < offset { return point }
+    if point >= offset + height { return point + 1 - height }
+    offset
+}
+
+pub fn draw(mut screen: terminal.Screen, mut app: App, color_depth: terminal.ColorDepth) needs { std.sys.Fs } {
+    let cols = screen.cols.to_u64()
+    let rows = screen.rows.to_u64()
+    if cols == 0 || rows == 0 { return }
+    let mono = app.config.mono || app.config.theme == "mono"
+    screen.look.depth = if mono { .Mono } else { color_depth }
+    let base = role_style(app.config, "normal", terminal.default_style())
+    terminal.clear_rect(mut screen.grid, ui.tokens.Area.new(0, 0, screen.cols, screen.rows), base)
+    let header = role_style(app.config, "header", ink(accent(app.config.theme), mono, terminal.ATTR_BOLD))
+    let page_rows = if rows > 2 { rows - 2 } else { 1 }
+    app.page = page_rows
+
+    if !app.plan.is_empty() {
+        paint(mut screen.grid, 0, 0, cols, " Operation preview   x run   o overwrite   r rename   s skip   q cancel", header)
+        app.plan_top = view_top(app.plan_top, app.plan_point, page_rows)
+        let i = 0u64
+        while i < page_rows && i + app.plan_top < app.plan.len() {
+            let at = i + app.plan_top
+            let change = app.plan[at]
+            let point = if at == app.plan_point { terminal.ATTR_REVERSE } else { terminal.ATTR_NONE }
+            let color = if change.action == .Delete { 1u8 } else { 3u8 }
+            let tag = if change.overwrite { "[overwrite] " }
+                else if unresolved(change, app.plan) { "[exists] " } else { "" }
+            let role = if change.action == .Delete { "flagged" } else { "conflict" }
+            let style = role_style(app.config, role, ink(color, mono, point))
+            let style = if at == app.plan_point { role_style(app.config, "point", style) } else { style }
+            paint(mut screen.grid, 0, i + 1, cols, "  $tag${change.describe()}", style)
+            i += 1
+        }
+    } else if app.editing {
+        paint(mut screen.grid, 0, 0, cols, " Wdired   C-c C-c preview   C-c C-k cancel", header)
+        let start = view_top(0, app.edit_point, page_rows)
+        let i = 0u64
+        while i < page_rows && i + start < app.names.len() {
+            let at = i + start
+            let name = app.names[at]
+            if at == app.edit_point {
+                let caret = app.edit_cursor
+                let before = show_path(name[0..caret].clone())
+                let after = show_path(name[caret..name.len()].clone())
+                paint(mut screen.grid, 0, i + 1, cols, "> ${before}▏$after", role_style(app.config, "point", terminal.Style { fg: base.fg, bg: base.bg, attr: terminal.ATTR_REVERSE }))
+            } else { paint(mut screen.grid, 0, i + 1, cols, "  $name", base) }
+            i += 1
+        }
+    } else {
+        draw_window(mut screen.grid, mut app, 0, 0, 0, cols, rows - 1, mono)
+    }
+
+    let bottom = if app.prompt is .Some(prompt) {
+        let left = show_path(prompt.input[0..prompt.cursor].clone())
+        let right = show_path(prompt.input[prompt.cursor..prompt.input.len()].clone())
+        let suffix = if app.message == "" { "" } else { "   ${app.message}" }
+        "${prompt.label}${left}▏$right$suffix"
+    } else if app.prefix != "" { "${app.prefix} …" }
+    else if app.message != "" { app.message.clone() }
+    else { " ? Help   M-x Command   C-x C-c Quit" }
+    let role = if app.prompt.is_some() { "prompt" } else { "status" }
+    paint(mut screen.grid, 0, rows - 1, cols, bottom, role_style(app.config, role, ink(7, mono, terminal.ATTR_REVERSE)))
+}
+
+fn draw_window(mut grid: terminal.Grid, mut app: App, node: u64, x: u64, y: u64,
+    width: u64, height: u64, mono: bool) {
+    match app.windows[node] {
+        .Leaf { pane } => draw_pane(mut grid, mut app, pane, x, y, width, height, mono),
+        .Split { first, second, vertical } => {
+            if vertical {
+                let left = width / 2
+                draw_window(mut grid, mut app, first, x, y, left, height, mono)
+                draw_window(mut grid, mut app, second, x + left, y, width - left, height, mono)
+            } else {
+                let top = height / 2
+                draw_window(mut grid, mut app, first, x, y, width, top, mono)
+                draw_window(mut grid, mut app, second, x, y + top, width, height - top, mono)
+            }
+        },
+    }
+}
+
+fn draw_pane(mut grid: terminal.Grid, mut app: App, pane: u64, x: u64, y: u64,
+    width: u64, height: u64, mono: bool) {
+    if height == 0 || width == 0 { return }
+    let active = pane == app.focus
+    let title_style = role_style(app.config, if active { "header" } else { "inactive" },
+        ink(accent(app.config.theme), mono, if active { terminal.ATTR_BOLD } else { terminal.ATTR_DIM }))
+    let bordered = (app.config.borders ?? (app.config.style == "rich")) && width >= 8 && height >= 4
+    if bordered {
+        terminal.draw_box(mut grid, ui.tokens.Area.new(x.to_u16(), y.to_u16(), width.to_u16(), height.to_u16()), .Rounded, title_style)
+    }
+    let gutter = if bordered { 1u64 } else { 0u64 }
+    let width = width - 2 * gutter
+    let x = x + gutter
+    let body = height - 1 - gutter
+    if active { app.page = std.num.max(1u64, body) }
+    if app.panes[pane].text is .Some(text) {
+        let point = app.panes[pane].text_point
+        let top = view_top(app.panes[pane].text_top, point, body)
+        paint(mut grid, x, y, width, " ${text.title}", title_style)
+        let i = 0u64
+        while i < body && top + i < text.lines.len() {
+            let at = top + i
+            let base = role_style(app.config, "normal", terminal.default_style())
+            let style = if active && at == point {
+                role_style(app.config, "point", terminal.Style { fg: base.fg, bg: base.bg, attr: terminal.ATTR_REVERSE })
+            } else { base }
+            paint(mut grid, x, y + i + 1, width, text.lines[at], style)
+            i += 1
+        }
+        return
+    }
+    let index = app.panes[pane].dir
+    let top = view_top(app.dirs[index].top, app.dirs[index].point, body)
+    app.dirs[index].top = top
+    let dir = app.dirs[index]
+    let status = if dir.filter == "" { "" } else { "  / ${dir.filter}" }
+    let focus_mark = if active { "›" } else { " " }
+    let sort = match dir.sort { .Name => "name", .Natural => "natural", .Size => "size", .Time => "time", .Extension => "extension" }
+    let loading = if dir.scanning() { "  [reading directory]" } else { "" }
+    let path = show_path(dir.path)
+    let branch = if dir.git.branch == "" { "" } else { "  ${dir.git.branch}" }
+    paint(mut grid, x, y, width, "$focus_mark $path  [$sort]$branch$status$loading", title_style)
+    let i = 0u64
+    while i < body && i + top < dir.visible.len() {
+        let at = top + i
+        let item = dir.entries[dir.visible[at]]
+        let selected = at == dir.point
+        let mark = dir.mark_at(item.path)
+        let attr = if active && selected { terminal.ATTR_REVERSE } else { terminal.ATTR_NONE }
+        let color = if mark == .Delete { 1u8 } else if mark == .Selected { 3u8 }
+            else if item.kind == .Dir { accent(app.config.theme) } else if item.kind == .Symlink { 5u8 } else { 7u8 }
+        let role = if mark == .Delete { "flagged" } else if mark == .Selected { "marked" }
+            else if item.kind == .Dir { "directory" } else if item.kind == .Symlink { "symlink" }
+            else if item.kind == .Other { "special" } else if item.mode & 73u16 != 0 { "executable" }
+            else { "normal" }
+        let style = role_style(app.config, role, ink(color, mono, attr))
+        let style = if selected && active { role_style(app.config, "point", style) } else { style }
+        paint(mut grid, x, y + i + 1, width, entry_text(dir, item, selected, app.config, width), style)
+        i += 1
+    }
+}
+
+
+fn accent(theme: str) -> u8 {
+    match theme {
+        "high-contrast" => 11, "nord" => 4, "gruvbox" => 3,
+        "solarized-dark" => 2, "dracula" => 5, _ => 6,
+    }
+}

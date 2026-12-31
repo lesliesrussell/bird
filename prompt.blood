@@ -1,0 +1,477 @@
+namespace bird
+
+pub fn replace_span(input: str, start: u64, end: u64, value: str) -> str {
+    "${input[0..start]}${value}${input[end..input.len()]}"
+}
+
+pub fn previous_char(input: str, cursor: u64) -> u64 {
+    if cursor == 0 { 0 } else { input.floor_char_boundary(cursor - 1) }
+}
+
+pub fn next_char(input: str, cursor: u64) -> u64 {
+    if cursor >= input.len() { return input.len() }
+    let pos = cursor + 1
+    while !input.is_char_boundary(pos) { pos += 1 }
+    pos
+}
+
+pub fn typed_char(code: u32) -> str {
+    if code < 32 || code == 127 || code >= 1114112 || (code >= 55296 && code <= 57343) { return "" }
+    let result = ""
+    std.text.push_char(mut result, std.text.Char(code))
+    result
+}
+
+pub fn App.submit(mut app: App, kind: PromptKind, input: str)
+    needs { std.os.Libc, std.sys.Clock, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, regex.Refused } {
+    let index = app.panes[app.focus].dir
+    let base = app.dir().path.clone()
+    if input != "" && kind != .Confirm { app.history.push(input.clone()) }
+    match kind {
+        .Copy | .Move | .Chmod => {
+            if input == "" { app.tell("Enter a destination or permissions"); return }
+            let action: Operation = match kind { .Copy => .Copy, .Move => .Move, _ => .Chmod }
+            let destination = if kind == .Chmod { "" } else { input_path(base, input) }
+            let mode = if kind == .Chmod { input.clone() } else { "" }
+            let items = app.dir().targets(.Selected, true)
+            app.begin_plan(destination_changes(action, items, destination, mode)?)
+        },
+        .Mkdir => {
+            if input != "" {
+                app.begin_plan([Change { action: .Mkdir, target: input_path(base, input) }])
+            }
+        },
+        .Open | .OpenOther => {
+            if input == "" { return }
+            if kind == .OpenOther { app.other() }
+            app.visit(input_path(base, input), false)?
+        },
+        .Filter => {
+            let selected = app.dir().current().path.clone()
+            app.dirs[index].filter = input.clone()
+            app.dirs[index].rebuild(selected)
+        },
+        .Goto => {
+            let path = std.path.normalize(input_path(base, input))
+            if !app.dirs[index].select(path) && app.dirs[index].scanning() {
+                app.dirs[index].finish_scan()?
+            }
+            if !app.dirs[index].select(path) {
+                let match_path = ""
+                for entry in app.dir().entries {
+                    if entry.name == input && entry.path.contains("\0") {
+                        if match_path != "" { app.tell("Ambiguous filename. Use the directory cursor."); return }
+                        match_path = entry.path.clone()
+                    }
+                }
+                if match_path == "" || !app.dirs[index].select(match_path) { app.tell("No visible file by that name") }
+            }
+        },
+        .Search | .SearchBack => app.message = "",
+        .Contents => app.content_search(input)?,
+        .KillBuffer => app.kill_buffer(input),
+        .Buffer | .BufferOther | .Jump | .JumpOther => {
+            let jumping = kind == .Jump || kind == .JumpOther
+            if !jumping && app.texts.lookup(input) is .Some(text) {
+                if kind == .BufferOther { app.other() }
+                app.panes[app.focus].text = .Some(text.clone())
+                app.panes[app.focus].text_point = 0
+                app.panes[app.focus].text_top = 0
+                return
+            }
+            let requested = if jumping { app.bookmarks.lookup(input) ?? input.clone() } else { input.clone() }
+            let i = 0u64
+            while i < app.dirs.len() {
+                let dir = app.dirs[i]
+                if dir.path == requested || basename(dir.path) == requested {
+                    if kind == .BufferOther || kind == .JumpOther { app.other() }
+                    app.panes[app.focus] = Pane { dir: i }
+                    return
+                }
+                i += 1
+            }
+            if jumping && input != "" {
+                if kind == .JumpOther { app.other() }
+                app.find_dir(input_path(base, requested))?
+            }
+            else { app.tell("No matching buffer") }
+        },
+        .Command => {
+            let name = input.trim()
+            let exact = command_names()
+            if exact.contains(name) { app.run(name)? }
+            else {
+                let choices = matching_commands(name)
+                if choices.len() == 1 { app.run(choices[0])? }
+                else if !choices.is_empty() {
+                    app.ask(.Command, "M-x ", name)
+                    app.message = std.text.join(choices, "  ")
+                } else { app.tell("Unknown command: $name") }
+            }
+        },
+        .Style => {
+            if input == "minimal" || input == "clean" || input == "rich" { app.config.style = input.clone() }
+            else { app.tell("Unknown UI style") }
+        },
+        .Theme => {
+            if theme_names().contains(input) { app.config.theme = input.clone() }
+            else { app.tell("Unknown theme") }
+        },
+        .ConflictRename => {
+            if input == "" { return }
+            app.plan[app.plan_point].target = input_path(base, input)
+            app.plan[app.plan_point].overwrite = false
+        },
+        .Confirm => {
+            if input == "yes" { app.execute_plan()? }
+            else { app.tell("Type yes to confirm the operation") }
+        },
+        .MarkRegex | .FlagRegex | .UnmarkRegex => {
+            app.dirs[index].finish_scan()?
+            let matcher = regex.compile_pcre(input)?
+            let i = 1u64
+            while i < app.dir().visible.len() {
+                let item = app.dir().entries[app.dir().visible[i]]
+                if matcher.find(item.name).is_some() {
+                    let path = item.path.clone()
+                    if kind == .UnmarkRegex { let _ = app.dirs[index].marks.remove(path) }
+                    else {
+                        let mark: Mark = if kind == .FlagRegex { .Delete } else { .Selected }
+                        app.dirs[index].marks.insert(move path, mark)
+                    }
+                }
+                i += 1
+            }
+        },
+        .WhereMark | .WhereFlag | .WhereUnmark => {
+            app.dirs[index].finish_scan()?
+            let terms = try { predicate(input)? } catch {
+                BadPredicate { message } => { app.tell(message); return },
+                _ => ?,
+            }
+            let now = std.sys.Clock.wall().ns
+            let i = 1u64
+            while i < app.dir().visible.len() {
+                let item = app.dir().entries[app.dir().visible[i]]
+                if matches_predicate(terms, item, now) {
+                    let path = item.path.clone()
+                    if kind == .WhereUnmark { let _ = app.dirs[index].marks.remove(path) }
+                    else {
+                        let mark: Mark = if kind == .WhereFlag { .Delete } else { .Selected }
+                        app.dirs[index].marks.insert(move path, mark)
+                    }
+                }
+                i += 1
+            }
+        },
+        .RenameRegex => {
+            let _ = regex.compile_pcre(input)?
+            app.pattern = input.clone()
+            app.ask(.Replacement, "Replace with: ")
+        },
+        .Replacement => {
+            app.dirs[index].finish_scan()?
+            let matcher = regex.compile_pcre(app.pattern)?
+            let items = app.dir().targets(.Selected, true)
+            let changes = Vec.new<Change>()
+            for item in items {
+                if matcher.captures_at(item.name, 0) is .Some(groups) {
+                    let result = replace_match(item.name, input, groups)
+                    if !valid_name(result) { app.tell("Replacement produces an invalid name"); return }
+                    if result != item.name {
+                        changes.push(change_for(.Move, item, std.path.join(parent(item.path), result), ""))
+                    }
+                }
+            }
+            app.begin_plan(move changes)
+        },
+        .Program => app.program(input, false)?,
+        .AsyncProgram => app.program(input, false, true)?,
+        .ShellProgram => {
+            if input != "" {
+                app.shell_script = input.clone()
+                app.ask(.ShellConfirm, "[SHELL MODE] Run command? Type yes: ")
+            }
+        },
+        .ShellConfirm => {
+            if input == "yes" {
+                let cmd = std.sys.command(app.config.shell)
+                std.sys.in_dir(mut cmd, app.dir().path)
+                std.sys.arg(mut cmd, "-c")
+                let script = app.shell_script.clone()
+                script.push(" \"$$@\"")
+                std.sys.arg(mut cmd, script)
+                std.sys.arg(mut cmd, "bird")
+                for item in app.dir().targets(.Selected, true) { std.sys.arg(mut cmd, item.path) }
+                let out = try { run_lossless(cmd)? }
+                    catch { std.sys.Nonzero { output } => move output, _ => ? }
+                let body = "${out.stdout}\n${out.stderr}"
+                app.show_text("*Shell Command Output*", body.lines())
+            } else { app.tell("Shell command cancelled") }
+            app.shell_script = ""
+        },
+        .OpenWith => {
+            for opener in app.config.open_with {
+                if opener.name == input {
+                    let argv = opener.argv.clone()
+                    let terminal = opener.terminal
+                    app.template(argv, terminal, false)?
+                    return
+                }
+            }
+            if input == "System default" {
+                let template: Vec<str> = if std.os.target() is .MacOs { ["open", "{file}"] } else { ["xdg-open", "{file}"] }
+                app.template(template, false, false)?
+            } else if input == "$$EDITOR" {
+                let path = app.dir().current().path.clone()
+                app.open_file(path, 0)?
+            } else {
+                app.program(input, true)?
+            }
+        },
+        .Bookmark => {
+            if input != "" {
+                app.bookmarks.insert(input.clone(), move base)
+                app.tell("Bookmark saved")
+            }
+        },
+        .DeleteBookmark => {
+            if app.bookmarks.remove(input).is_some() { app.tell("Bookmark removed") }
+            else { app.tell("No bookmark by that name") }
+        },
+    }
+}
+
+fn replace_match(name: str, replacement: str, groups: Vec<Option<regex.Span>>) -> str {
+    if groups.is_empty() { return name.clone() }
+    let .Some(full) = groups[0] else { return name.clone() }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(name[0..full.lo])
+    let i = 0u64
+    while i < replacement.len() {
+        let b = replacement.byte(i)
+        if b == 36u8 && i + 1 < replacement.len() {
+            let digit = replacement.byte(i + 1)
+            if digit >= 48u8 && digit <= 57u8 {
+                let group = (digit - 48u8).to_u64()
+                if group < groups.len() && groups[group] is .Some(span) {
+                    bytes.push_str(name[span.lo..span.hi])
+                }
+                i += 2
+                continue
+            }
+            if digit == 36u8 { i += 1 }
+        }
+        bytes.push_byte(replacement.byte(i))
+        i += 1
+    }
+    bytes.push_str(name[full.hi..name.len()])
+    try { bytes.to_str()? } catch { std.Malformed {} => name.clone() }
+}
+
+pub fn search_prompt(kind: PromptKind) -> bool {
+    kind == .Search || kind == .SearchBack
+}
+
+pub fn App.search_point(app: App) -> u64 {
+    if app.panes[app.focus].text.is_some() { return app.panes[app.focus].text_point }
+    app.dir().point
+}
+
+pub fn App.set_search_point(mut app: App, point: u64) {
+    if app.panes[app.focus].text is .Some(text) {
+        let at = shifted(point, 0, text.lines.len())
+        app.panes[app.focus].text_point = at
+    } else {
+        let index = app.panes[app.focus].dir
+        app.dirs[index].point = shifted(point, 0, app.dirs[index].visible.len())
+    }
+}
+
+pub fn App.search(mut app: App, prompt: Prompt, repeat: bool) {
+    let query = prompt.input
+    if query == "" {
+        app.set_search_point(prompt.search_origin)
+        app.message = ""
+        return
+    }
+    let pane = app.focus
+    let text_mode = app.panes[pane].text.is_some()
+    let count = if app.panes[pane].text is .Some(text) { text.lines.len() }
+        else { app.dir().visible.len() }
+    let start = if repeat { app.search_point() } else { prompt.search_origin }
+    let i = 0u64
+    while i < count {
+        let offset = (if repeat { i + 1 } else { i }) % count
+        let row = if prompt.kind == .SearchBack { (start % count + count - offset) % count }
+            else { (start + offset) % count }
+        let matches = if app.panes[pane].text is .Some(text) { text.lines[row].contains(query) }
+            else { app.dir().entries[app.dir().visible[row]].name.contains(query) }
+        if matches && (text_mode || row > 0) {
+            app.set_search_point(row)
+            app.message = ""
+            return
+        }
+        i += 1
+    }
+    app.message = "No match"
+}
+
+pub fn App.content_search(mut app: App, pattern: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(app.config.search[0])
+    std.sys.in_dir(mut cmd, app.dir().path)
+    let i = 1u64
+    while i < app.config.search.len() { std.sys.arg(mut cmd, app.config.search[i]); i += 1 }
+    std.sys.arg(mut cmd, pattern)
+    let items = app.dir().targets(.Selected, false)
+    if items.is_empty() { std.sys.arg(mut cmd, if app.dir().path.contains("\0") { app.dir().path.clone() } else { "." }) }
+    else { for item in items { std.sys.arg(mut cmd, item.path) } }
+    let out = try { run_lossless(cmd)? } catch { std.sys.Nonzero { output } => move output, _ => ? }
+    let lines = Vec.new<str>()
+    let locations = Map.new<u64, Location>()
+    for record in out.stdout.lines() {
+        let hit = try { parse_search_hit(record)? } catch { std.json.Bad { .. } => Option<SearchHit>.None }
+        if move hit is .Some(result) {
+            let path = if result.path.starts_with("/") { result.path.clone() }
+                else { std.path.join(app.dir().path, result.path) }
+            locations.insert(lines.len(), Location { path: move path, line: result.line })
+            lines.push("${show_path(result.path)}:${result.line}: ${result.content.trim()}")
+        }
+    }
+    if lines.is_empty() {
+        if out.stderr == "" { lines.push("No matches") } else { lines.push(out.stderr.clone()) }
+    }
+    let text = TextBuffer { title: "*Search Results*", lines: move lines, locations: move locations }
+    app.texts.insert("*Search Results*", text.clone())
+    app.panes[app.focus].text = .Some(move text)
+    app.panes[app.focus].text_point = 0
+    app.panes[app.focus].text_top = 0
+}
+
+pub fn App.complete(app: App, prompt: Prompt) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let candidates = Vec.new<str>()
+    if prompt.kind == .Command {
+        return matching_commands(prompt.input)
+    } else if prompt.kind == .Buffer || prompt.kind == .BufferOther || prompt.kind == .KillBuffer || prompt.kind == .Jump || prompt.kind == .JumpOther || prompt.kind == .DeleteBookmark {
+        if prompt.kind == .Buffer || prompt.kind == .BufferOther || prompt.kind == .KillBuffer {
+            for name in app.texts.keys_view() {
+                if name.starts_with(prompt.input) { candidates.push(name.clone()) }
+            }
+        }
+        if prompt.kind != .DeleteBookmark {
+            for dir in app.dirs {
+                if dir.path.starts_with(prompt.input) || basename(dir.path).starts_with(prompt.input) {
+                    candidates.push(dir.path.clone())
+                }
+            }
+        }
+        if prompt.kind == .Jump || prompt.kind == .JumpOther {
+            for path in app.visits.keys_view() {
+                if path.starts_with(prompt.input) && !candidates.contains(path) { candidates.push(path.clone()) }
+            }
+        }
+        if prompt.kind == .Jump || prompt.kind == .JumpOther || prompt.kind == .DeleteBookmark {
+            for name in app.bookmarks.keys_view() {
+                if name.starts_with(prompt.input) { candidates.push(name.clone()) }
+            }
+        }
+    } else if prompt.kind == .OpenWith {
+        for opener in app.config.open_with {
+            if !opener.name.starts_with(prompt.input) { continue }
+            let allowed = true
+            for item in app.dir().targets(.Selected, true) {
+                if !opener_matches(opener, item.path) { allowed = false; break }
+            }
+            if allowed { candidates.push(opener.name.clone()) }
+        }
+        if "System default".starts_with(prompt.input) { candidates.push("System default") }
+        if "$$EDITOR".starts_with(prompt.input) { candidates.push("$$EDITOR") }
+    } else if prompt.kind == .Theme || prompt.kind == .Style {
+        let choices: Vec<str> = if prompt.kind == .Theme { theme_names() } else { ["clean", "rich", "minimal"] }
+        for choice in choices { if choice.starts_with(prompt.input) { candidates.push(choice.clone()) } }
+    } else if prompt.kind == .Open || prompt.kind == .OpenOther || prompt.kind == .Copy ||
+        prompt.kind == .Move || prompt.kind == .Mkdir || prompt.kind == .Goto || prompt.kind == .ConflictRename {
+        let parts = prompt.input.split("/")
+        let name = parts[parts.len() - 1]
+        let prefix = prompt.input[0..prompt.input.len() - name.len()].clone()
+        let base = if prefix == "" { app.dir().path.clone() } else { input_path(app.dir().path, prefix) }
+        let entries = try { list_paths(base)? } catch { std.sys.IoError { .. } => Vec.new() }
+        for item in entries {
+            if (item.name.starts_with(name) || item.key.starts_with(name)) && (!item.name.starts_with(".") || name.starts_with(".")) {
+                let suffix = if item.kind == .Dir { "/" } else { "" }
+                candidates.push("$prefix${item.key}$suffix")
+            }
+        }
+    }
+    candidates.sort()
+    candidates
+}
+
+pub fn extra_commands() -> Vec<str> {
+    [
+        "dired-do-flagged-delete-permanently", "dired-do-shell-command-in-shell", "dired-sort-by-name", "dired-sort-by-natural", "dired-sort-by-size",
+        "dired-sort-by-time", "dired-sort-by-extension", "dired-sort-reverse",
+        "dired-sort-toggle-dirs-first", "cycle-theme", "cycle-style", "load-theme", "load-style", "view-diagnostics",
+        "view-messages", "dired-reload-config",
+    ]
+}
+
+pub fn theme_names() -> Vec<str> {
+    [DEFAULT_THEME, "default", "high-contrast", "mono", "nord", "gruvbox", "solarized-dark", "dracula"]
+}
+
+
+pub struct SearchHit { path: str, line: u64, content: str }
+
+fn parse_search_hit(record: str) -> Option<SearchHit> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(record)
+    if root.field("type")?.as_str()? != "match" { return .None }
+    let data = root.field("data")?
+    .Some(SearchHit { path: search_field(data.field("path")?, true)?,
+        line: data.field("line_number")?.as_u64()?, content: search_field(data.field("lines")?, false)? })
+}
+
+
+pub fn command_names() -> Vec<str> {
+    let commands = extra_commands()
+    let seen = Set.new<str>()
+    for command in commands { let _ = seen.insert(command.clone()) }
+    for binding in bindings() {
+        if seen.insert(binding.command.clone()) { commands.push(binding.command.clone()) }
+    }
+    commands.sort()
+    commands
+}
+
+fn matching_commands(query: str) -> Vec<str> {
+    let commands = command_names()
+    let exact = Vec.new<str>()
+    let fuzzy = Vec.new<str>()
+    for command in commands {
+        if command.starts_with(query) {
+            exact.push(command.clone())
+            continue
+        }
+        let i = 0u64
+        let j = 0u64
+        while i < command.len() && j < query.len() {
+            if command.byte(i) == query.byte(j) { j += 1 }
+            i += 1
+        }
+        if j == query.len() { fuzzy.push(command.clone()) }
+    }
+    if exact.is_empty() { move fuzzy } else { move exact }
+}
+
+
+fn search_field(node: std.json.Cursor, path: bool) -> str fails { std.json.Bad } {
+    try { return node.field("text")?.as_str()? } catch { std.json.Bad { .. } => () }
+    let encoded = node.field("bytes")?.as_str()?
+    let decoded = try { std.enc.base64_decode_vec(encoded, .Standard)? } catch {
+        std.Malformed {} => return ""
+    }
+    if path { return encode_path(decoded) }
+    std.sys.decode_utf8_lossy(decoded)
+}

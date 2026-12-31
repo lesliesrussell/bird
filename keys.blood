@@ -1,0 +1,389 @@
+namespace bird
+
+pub struct Binding { mode: str, key: str, command: str }
+
+pub fn bindings() -> Vec<Binding> {
+    [
+        Binding { mode: "global", key: "C-x d", command: "dired-open-directory" },
+        Binding { mode: "global", key: "C-x C-f", command: "dired-find-file" },
+        Binding { mode: "global", key: "C-x k", command: "buffer-kill" },
+        Binding { mode: "global", key: "C-x b", command: "switch-to-buffer" },
+        Binding { mode: "global", key: "C-x u", command: "dired-undo" },
+        Binding { mode: "global", key: "C-/", command: "dired-undo" },
+        Binding { mode: "global", key: "C-_", command: "dired-undo" },
+        Binding { mode: "global", key: "C-x C-c", command: "save-buffers-kill-terminal" },
+        Binding { mode: "global", key: "C-x 2", command: "split-window-below" },
+        Binding { mode: "global", key: "C-x 3", command: "split-window-right" },
+        Binding { mode: "global", key: "C-x o", command: "other-window" },
+        Binding { mode: "global", key: "C-x 0", command: "delete-window" },
+        Binding { mode: "global", key: "C-x 1", command: "delete-other-windows" },
+        Binding { mode: "global", key: "C-x 4 d", command: "dired-other-window" },
+        Binding { mode: "global", key: "C-x 4 f", command: "find-file-other-window" },
+        Binding { mode: "global", key: "C-x 4 C-f", command: "find-file-other-window" },
+        Binding { mode: "global", key: "C-x 4 b", command: "switch-to-buffer-other-window" },
+        Binding { mode: "dired", key: "o", command: "dired-find-file-other-window" },
+        Binding { mode: "global", key: "C-n", command: "next-line" },
+        Binding { mode: "global", key: "<down>", command: "next-line" },
+        Binding { mode: "global", key: "C-p", command: "previous-line" },
+        Binding { mode: "global", key: "<up>", command: "previous-line" },
+        Binding { mode: "global", key: "M-<", command: "beginning-of-buffer" },
+        Binding { mode: "global", key: "<home>", command: "beginning-of-buffer" },
+        Binding { mode: "global", key: "M->", command: "end-of-buffer" },
+        Binding { mode: "global", key: "<end>", command: "end-of-buffer" },
+        Binding { mode: "global", key: "C-v", command: "scroll-up-command" },
+        Binding { mode: "global", key: "<next>", command: "scroll-up-command" },
+        Binding { mode: "global", key: "M-v", command: "scroll-down-command" },
+        Binding { mode: "global", key: "<prior>", command: "scroll-down-command" },
+        Binding { mode: "global", key: "C-s", command: "isearch-forward" },
+        Binding { mode: "global", key: "C-r", command: "isearch-backward" },
+        Binding { mode: "global", key: "M-x", command: "execute-extended-command" },
+        Binding { mode: "global", key: "C-g", command: "keyboard-quit" },
+        Binding { mode: "global", key: "C-h m", command: "help-for-help" },
+        Binding { mode: "global", key: "C-h b", command: "help-for-help" },
+        Binding { mode: "global", key: "<f1>", command: "help-for-help" },
+        Binding { mode: "dired", key: "RET", command: "dired-visit" },
+        Binding { mode: "dired", key: "f", command: "dired-visit" },
+        Binding { mode: "dired", key: "e", command: "dired-visit" },
+        Binding { mode: "dired", key: "O", command: "dired-open-with" },
+        Binding { mode: "dired", key: "v", command: "split-window-to-file-view" },
+        Binding { mode: "global", key: "C-M-v", command: "scroll-other-window" },
+        Binding { mode: "global", key: "C-M-b", command: "scroll-other-window-down" },
+        Binding { mode: "dired", key: "J", command: "jump-to-directory" },
+        Binding { mode: "global", key: "C-x 4 J", command: "jump-to-directory-other-window" },
+        Binding { mode: "global", key: "C-x r m", command: "dired-bookmark-set" },
+        Binding { mode: "global", key: "C-x r d", command: "dired-bookmark-delete" },
+        Binding { mode: "dired", key: "C-c &", command: "dired-open-terminal" },
+        Binding { mode: "dired", key: "C-c !", command: "dired-shell-here" },
+        Binding { mode: "dired", key: "C-c G", command: "dired-git-ui" },
+        Binding { mode: "dired", key: "C-c q", command: "dired-quit-here" },
+        Binding { mode: "dired", key: "w", command: "dired-copy-name" },
+        Binding { mode: "dired", key: "W", command: "dired-copy-path" },
+        Binding { mode: "dired", key: "^", command: "dired-up-directory" },
+        Binding { mode: "dired", key: "g", command: "revert-buffer" },
+        Binding { mode: "dired", key: "n", command: "next-line" },
+        Binding { mode: "dired", key: "SPC", command: "next-line" },
+        Binding { mode: "dired", key: "p", command: "previous-line" },
+        Binding { mode: "dired", key: "j", command: "dired-goto-file" },
+        Binding { mode: "dired", key: "m", command: "dired-mark" },
+        Binding { mode: "dired", key: "u", command: "dired-unmark" },
+        Binding { mode: "dired", key: "DEL", command: "dired-unmark-backward" },
+        Binding { mode: "dired", key: "U", command: "dired-unmark-all-marks" },
+        Binding { mode: "dired", key: "t", command: "dired-toggle-marks" },
+        Binding { mode: "dired", key: "d", command: "dired-flag-file-deletion" },
+        Binding { mode: "dired", key: "x", command: "dired-do-flagged-delete" },
+        Binding { mode: "dired", key: "C", command: "dired-do-copy" },
+        Binding { mode: "dired", key: "R", command: "dired-do-rename" },
+        Binding { mode: "dired", key: "M", command: "dired-do-chmod" },
+        Binding { mode: "dired", key: "+", command: "dired-create-directory" },
+        Binding { mode: "dired", key: "!", command: "dired-do-shell-command" },
+        Binding { mode: "dired", key: "&", command: "dired-do-async-shell-command" },
+        Binding { mode: "dired", key: "% m", command: "dired-mark-files-regexp" },
+        Binding { mode: "dired", key: "% d", command: "dired-flag-files-regexp" },
+        Binding { mode: "dired", key: "% u", command: "dired-unmark-files-regexp" },
+        Binding { mode: "dired", key: "% M", command: "dired-mark-files-where" },
+        Binding { mode: "dired", key: "% D", command: "dired-flag-files-where" },
+        Binding { mode: "dired", key: "% U", command: "dired-unmark-files-where" },
+        Binding { mode: "dired", key: "% r", command: "dired-do-rename-regexp" },
+        Binding { mode: "dired", key: "% R", command: "dired-do-rename-regexp" },
+        Binding { mode: "dired", key: "i", command: "dired-maybe-insert-subdir" },
+        Binding { mode: "dired", key: "$", command: "dired-hide-subdir" },
+        Binding { mode: "dired", key: "A", command: "dired-search-files-content" },
+        Binding { mode: "dired", key: "s", command: "dired-sort-toggle-or-edit" },
+        Binding { mode: "dired", key: "/", command: "dired-filter" },
+        Binding { mode: "dired", key: "C-x M-o", command: "dired-toggle-hidden" },
+        Binding { mode: "dired", key: "C-x C-q", command: "wdired-toggle-edit" },
+        Binding { mode: "dired", key: "b", command: "switch-to-buffer" },
+        Binding { mode: "dired", key: "?", command: "help-for-help" },
+        Binding { mode: "dired", key: "h", command: "help-for-help" },
+        Binding { mode: "dired", key: "q", command: "quit-window" },
+        Binding { mode: "text", key: "RET", command: "text-visit" },
+        Binding { mode: "text", key: "n", command: "next-line" },
+        Binding { mode: "text", key: "p", command: "previous-line" },
+        Binding { mode: "text", key: "C-c C-c", command: "process-kill" },
+        Binding { mode: "text", key: "q", command: "quit-window" },
+        Binding { mode: "text", key: "?", command: "help-for-help" },
+        Binding { mode: "text", key: "b", command: "switch-to-buffer" },
+    ]
+}
+
+pub fn help_lines() -> Vec<str> {
+    let lines = Vec.new<str>()
+    lines.push("Bird — directory editor")
+    lines.push("")
+    for binding in bindings() { lines.push("${binding.key}    ${binding.command}") }
+    lines.push("")
+    lines.push("Preview: x/y execute, q cancel, s skip, D toggle permanent deletion")
+    lines.push("Wdired: C-c C-c preview, C-c C-k cancel, arrow keys move")
+    lines
+}
+
+pub fn notation(code: u32, mods: u8) -> str {
+    let special = match code {
+        k if k == terminal.KEY_ENTER => "RET", k if k == terminal.KEY_TAB => "TAB", k if k == terminal.KEY_BACKSPACE => "DEL",
+        k if k == terminal.KEY_ESCAPE => "ESC", k if k == terminal.KEY_DELETE => "<delete>", k if k == terminal.KEY_LEFT => "<left>", k if k == terminal.KEY_RIGHT => "<right>",
+        k if k == terminal.KEY_UP => "<up>", k if k == terminal.KEY_DOWN => "<down>", k if k == terminal.KEY_HOME => "<home>",
+        k if k == terminal.KEY_END => "<end>", k if k == terminal.KEY_PAGE_UP => "<prior>", k if k == terminal.KEY_PAGE_DOWN => "<next>",
+        k if k == terminal.KEY_F1 => "<f1>", 32u32 => "SPC", _ => typed_char(code),
+    }
+    let ctrl = if (mods & terminal.MOD_CTRL) != 0 { "C-" } else { "" }
+    let alt = if (mods & terminal.MOD_ALT) != 0 { "M-" } else { "" }
+    if special == "" { return "" }
+    "$ctrl$alt$special"
+}
+
+pub fn App.key(mut app: App, code: u32, mods: u8)
+    needs { std.os.Libc, std.sys.Clock, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, regex.Refused } {
+    let key = notation(code, mods)
+    if key == "" { return }
+    if app.prompt.is_some() {
+        app.prompt_key(key, code, mods)?
+        return
+    }
+    if key == "C-g" {
+        app.run("keyboard-quit")?
+        return
+    }
+    if app.editing { app.edit_key(key, code, mods); return }
+    if !app.plan.is_empty() {
+        app.preview_key(key)?
+        return
+    }
+    let seq = if app.prefix == "" { key.clone() } else { "${app.prefix} $key" }
+    app.prefix = ""
+    let mode = if app.panes[app.focus].text.is_some() { "text" } else { "dired" }
+    let configured = app.config.bindings.lookup("$mode:$seq") ?? (app.config.bindings.lookup("global:$seq") ?? "")
+    if configured.starts_with("plugin:") { app.tell("Plugin bindings are unavailable: $configured"); return }
+    if configured != "" { app.run(configured)?; return }
+    let exec = app.config.key_exec.lookup("$mode:$seq") ?? (app.config.key_exec.lookup("global:$seq") ?? Vec.new())
+    if !exec.is_empty() { app.template(exec, false, true)?; return }
+    let prefix = "$seq "
+    for binding in bindings() {
+        if binding.mode == mode && binding.key == seq { app.run(binding.command)?; return }
+    }
+    for binding in bindings() {
+        if binding.mode == "global" && binding.key == seq { app.run(binding.command)?; return }
+        if (binding.mode == "global" || binding.mode == mode) && binding.key.starts_with(prefix) {
+            app.prefix = seq.clone()
+        }
+    }
+    for custom in app.config.bindings.keys_view() {
+        if custom.starts_with("$mode:$prefix") || custom.starts_with("global:$prefix") {
+            app.prefix = seq.clone()
+        }
+    }
+    for custom in app.config.key_exec.keys_view() {
+        if custom.starts_with("$mode:$prefix") || custom.starts_with("global:$prefix") {
+            app.prefix = seq.clone()
+        }
+    }
+    if app.prefix == "" { app.tell("Undefined key: $seq") }
+}
+
+pub fn App.prompt_key(mut app: App, key: str, code: u32, mods: u8)
+    needs { std.os.Libc, std.sys.Clock, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, regex.Refused } {
+    let .Some(old) = app.prompt else { return }
+    let prompt = Prompt { kind: old.kind, label: old.label.clone(), input: old.input.clone(),
+        cursor: old.cursor, search_origin: old.search_origin }
+    let before = prompt.input.clone()
+    let cursor = prompt.cursor
+    match key {
+        "C-g" | "ESC" => {
+            if search_prompt(prompt.kind) { app.set_search_point(prompt.search_origin) }
+            app.prompt = .None
+            app.tell("Cancelled")
+            return
+        },
+        "C-s" | "C-r" if search_prompt(prompt.kind) => {
+            prompt.kind = if key == "C-r" { .SearchBack } else { .Search }
+            prompt.label = if key == "C-r" { "I-search backward: " } else { "I-search: " }
+            app.search(prompt, true)
+            app.prompt = .Some(move prompt)
+            return
+        },
+        "RET" => {
+            app.prompt = .None
+            app.submit(prompt.kind, prompt.input)?
+            return
+        },
+        "C-a" | "<home>" => prompt.cursor = 0,
+        "C-e" | "<end>" => prompt.cursor = prompt.input.len(),
+        "C-b" | "<left>" => prompt.cursor = previous_char(prompt.input, cursor),
+        "C-f" | "<right>" => prompt.cursor = next_char(prompt.input, cursor),
+        "DEL" => {
+            prompt.cursor = previous_char(prompt.input, cursor)
+            prompt.input = replace_span(prompt.input, prompt.cursor, cursor, "")
+        },
+        "C-d" | "<delete>" => prompt.input = replace_span(prompt.input, cursor, next_char(prompt.input, cursor), ""),
+        "C-k" => prompt.input = replace_span(prompt.input, cursor, prompt.input.len(), ""),
+        "C-u" => { prompt.input = ""; prompt.cursor = 0 },
+        "<up>" | "M-p" | "C-p" => {
+            if app.history_at > 0 {
+                app.history_at -= 1
+                prompt.input = app.history[app.history_at].clone()
+                prompt.cursor = prompt.input.len()
+            }
+        },
+        "<down>" | "M-n" | "C-n" => {
+            if app.history_at < app.history.len() {
+                app.history_at += 1
+                prompt.input = app.history.get_cloned(app.history_at) ?? ""
+                prompt.cursor = prompt.input.len()
+            }
+        },
+        "TAB" => {
+            let choices = app.complete(prompt)
+            if choices.len() == 1 {
+                prompt.input = choices[0].clone()
+                prompt.cursor = prompt.input.len()
+            } else if !choices.is_empty() {
+                let shared = common_prefix(choices)
+                if shared.len() > prompt.input.len() {
+                    prompt.input = move shared
+                    prompt.cursor = prompt.input.len()
+                }
+                app.message = std.text.join(choices, "  ")
+            } else { app.message = "No completions" }
+        },
+        _ => {
+            if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 && !(code >= 57344u32 && code <= 63743u32) {
+                let value = typed_char(code)
+                prompt.input = replace_span(prompt.input, cursor, cursor, value)
+                prompt.cursor += value.len()
+            }
+        },
+    }
+    if search_prompt(prompt.kind) && prompt.input != before { app.search(prompt, false) }
+    app.prompt = .Some(move prompt)
+}
+
+pub fn common_prefix(items: Vec<str>) -> str {
+    if items.is_empty() { return "" }
+    let first = items[0]
+    let end = first.len()
+    for item in items {
+        end = std.num.min(end, item.len())
+        let i = 0u64
+        while i < end && first.byte(i) == item.byte(i) { i += 1 }
+        end = first.floor_char_boundary(i)
+    }
+    first[0..end].clone()
+}
+
+pub fn App.preview_key(mut app: App, key: str)
+    needs { std.sys.Clock, std.os.Libc, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let seq = if app.prefix == "" { key.clone() } else { "${app.prefix} $key" }
+    app.prefix = ""
+    match seq {
+        "x" | "y" | "C-c C-c" => {
+            if plan_collision(app.plan) { app.tell("Collision: multiple entries have the same destination"); return }
+            let confirm = false
+            for change in app.plan {
+                if unresolved(change, app.plan) { app.tell("Resolve destination conflicts before executing"); return }
+                if change.action == .Delete || change.overwrite { confirm = true }
+            }
+            if confirm { app.ask(.Confirm, "Confirm removal or replacement. Type yes: ") }
+            else { app.execute_plan()? }
+        },
+        "C-c" => app.prefix = seq.clone(),
+        "q" | "ESC" => {
+            app.plan.clear()
+            app.editing = app.return_to_edit
+            app.return_to_edit = false
+            app.tell("Preview cancelled")
+        },
+        "n" | "C-n" | "<down>" => app.step(1),
+        "p" | "C-p" | "<up>" => app.step(-1),
+        "D" => {
+            let i = 0u64
+            while i < app.plan.len() {
+                let action = app.plan[i].action
+                if action == .Trash { app.plan[i].action = .Delete }
+                else if action == .Delete { app.plan[i].action = .Trash }
+                i += 1
+            }
+        },
+        "o" | "a" => app.plan[app.plan_point].replace_target(key == "o"),
+        "O" => {
+            let i = 0u64
+            while i < app.plan.len() { app.plan[i].replace_target(true); i += 1 }
+        },
+        "r" => {
+            let current = app.plan[app.plan_point]
+            if current.target != "" && (current.action == .Copy || current.action == .Move) {
+                app.ask(.ConflictRename, "New destination: ", current.target.clone())
+            }
+        },
+        "s" => {
+            let _ = app.plan.try_remove(app.plan_point)
+            app.plan_point = shifted(app.plan_point, 0, app.plan.len())
+        },
+        "S" => {
+            let i = app.plan.len()
+            while i > 0 {
+                i -= 1
+                if unresolved(app.plan[i], app.plan) { let _ = app.plan.try_remove(i) }
+            }
+            app.plan_point = shifted(app.plan_point, 0, app.plan.len())
+        },
+        _ => (),
+    }
+}
+
+pub fn App.edit_key(mut app: App, key: str, code: u32, mods: u8) {
+    let seq = if app.prefix == "" { key.clone() } else { "${app.prefix} $key" }
+    app.prefix = ""
+    if seq == "C-c C-c" || seq == "C-x C-q" || seq == "C-x C-s" { app.finish_edit(); return }
+    if seq == "C-c C-k" || seq == "C-c ESC" || seq == "ESC" { app.editing = false; return }
+    if seq == "C-c" || seq == "C-x" { app.prefix = seq.clone(); return }
+    let row = app.edit_point
+    let name = app.names[row].clone()
+    let cursor = app.edit_cursor
+    match seq {
+        "C-n" | "<down>" | "RET" => {
+            app.edit_point = shifted(row, 1, app.names.len())
+            app.edit_cursor = app.names[app.edit_point].len()
+        },
+        "C-p" | "<up>" => {
+            app.edit_point = shifted(row, -1, app.names.len())
+            app.edit_cursor = app.names[app.edit_point].len()
+        },
+        "C-a" | "<home>" => app.edit_cursor = 0,
+        "C-e" | "<end>" => app.edit_cursor = name.len(),
+        "C-b" | "<left>" => app.edit_cursor = previous_char(name, cursor),
+        "C-f" | "<right>" => app.edit_cursor = next_char(name, cursor),
+        "DEL" => {
+            app.edit_cursor = previous_char(name, cursor)
+            app.names[row] = replace_span(name, app.edit_cursor, cursor, "")
+        },
+        "C-d" | "<delete>" => app.names[row] = replace_span(name, cursor, next_char(name, cursor), ""),
+        "C-k" => app.names[row] = replace_span(name, cursor, name.len(), ""),
+        _ => {
+            if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 && !(code >= 57344u32 && code <= 63743u32) {
+                let value = typed_char(code)
+                app.names[row] = replace_span(name, cursor, cursor, value)
+                app.edit_cursor += value.len()
+            }
+        },
+    }
+}
+
+
+pub fn App.paste(mut app: App, input: str) {
+    if input == "" || input.contains("\0") { return }
+    if app.prompt is .Some(old) {
+        let cursor = old.cursor
+        let text = replace_span(old.input, cursor, cursor, input)
+        let prompt = Prompt { kind: old.kind, label: old.label.clone(),
+            input: move text, cursor: cursor + input.len(), search_origin: old.search_origin }
+        if search_prompt(prompt.kind) { app.search(prompt, false) }
+        app.prompt = .Some(move prompt)
+    } else if app.editing && !input.contains("\n") {
+        let row = app.edit_point
+        let cursor = app.edit_cursor
+        let name = replace_span(app.names[row], cursor, cursor, input)
+        app.names[row] = move name
+        app.edit_cursor += input.len()
+    }
+}

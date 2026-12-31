@@ -1,0 +1,290 @@
+namespace bird
+
+pub fn App.step(mut app: App, amount: i64) {
+    if !app.plan.is_empty() {
+        app.plan_point = shifted(app.plan_point, amount, app.plan.len())
+    } else if app.panes[app.focus].text is .Some(text) {
+        let point = shifted(app.panes[app.focus].text_point, amount, text.lines.len())
+        app.panes[app.focus].text_point = point
+    } else {
+        app.dirs[app.panes[app.focus].dir].step(amount)
+    }
+}
+
+pub fn shifted(point: u64, amount: i64, length: u64) -> u64 {
+    if length == 0 { return 0 }
+    std.num.clamp(point.to_i64() + amount, 0i64, (length - 1).to_i64()).to_u64()
+}
+
+pub fn App.sort_by(mut app: App, sort: Sort, reverse: bool, dirs_first: bool) {
+    let path = app.dir().current().path.clone()
+    let index = app.panes[app.focus].dir
+    app.dirs[index].sort = sort
+    app.dirs[index].reverse = reverse
+    app.dirs[index].dirs_first = dirs_first
+    app.dirs[index].rebuild(path)
+}
+
+fn App.flagged_plan(mut app: App, action: Operation) {
+    let items = app.dir().targets(.Delete, false)
+    let changes = Vec.new<Change>()
+    for item in items { changes.push(change_for(action, item, "", "")) }
+    app.begin_plan(move changes)
+}
+
+pub fn App.run(mut app: App, command: str)
+    needs { std.sys.Clock, std.os.Libc, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let index = app.panes[app.focus].dir
+    let current_sort = app.dir().sort
+    let reverse = app.dir().reverse
+    let dirs_first = app.dir().dirs_first
+    match command {
+        "dired-maybe-insert-subdir" | "dired-hide-subdir" => {
+            let item = app.dir().current()
+            let path = item.path.clone()
+            let kind = item.kind
+            let name = item.name.clone()
+            if name != ".." && kind == .Dir && command == "dired-maybe-insert-subdir" {
+                let _ = app.dirs[index].expanded.insert(path.clone())
+                app.dirs[index].reload()?
+                app.dirs[index].finish_scan()?
+            } else if command == "dired-hide-subdir" {
+                let branch = path.clone()
+                while branch != app.dir().path && branch != "/" {
+                    if app.dirs[index].expanded.remove(branch) {
+                        app.dirs[index].reload()?
+                app.dirs[index].finish_scan()?
+                        let _ = app.dirs[index].select(branch)
+                        break
+                    }
+                    branch = parent(branch)
+                }
+            } else if kind == .Symlink { app.tell("Inline expansion is disabled for symlinks") }
+        },
+        "next-line" => app.step(1),
+        "previous-line" => app.step(-1),
+        "scroll-up-command" => app.step(app.page.to_i64()),
+        "scroll-down-command" => app.step(-app.page.to_i64()),
+        "beginning-of-buffer" => app.step(-1000000000),
+        "end-of-buffer" => app.step(1000000000),
+        "save-buffers-kill-terminal" => app.quit = true,
+        "dired-quit-here" => { app.quit_directory = true; app.quit = true },
+        "buffer-kill" => app.ask(.KillBuffer, "Kill buffer: ", app.buffer_name()),
+        "quit-window" => {
+            if app.panes[app.focus].text.is_some() { app.panes[app.focus].text = .None }
+            else if app.panes.len() > 1 { app.close_other(false) }
+            else { app.quit = true }
+        },
+        "keyboard-quit" => {
+            app.prompt = .None
+            app.plan.clear()
+            app.editing = app.return_to_edit
+            app.return_to_edit = false
+            app.prefix = ""
+            app.message = "Cancelled"
+        },
+        "dired-visit" | "dired-find-file-other-window" | "split-window-to-file-view" => {
+            let path = app.dir().current().path.clone()
+            if command != "dired-visit" { app.other() }
+            app.visit(path, command == "split-window-to-file-view")?
+        },
+        "text-visit" => {
+            let point = app.panes[app.focus].text_point
+            if app.panes[app.focus].text is .Some(text) && text.locations.lookup(point) is .Some(loc) {
+                let path = loc.path.clone()
+                let line = loc.line
+                app.open_file(path, line)?
+            }
+        },
+        "dired-up-directory" => app.back()?,
+        "revert-buffer" => { app.dirs[index].reload()?; app.refresh_git(); app.message = "Refreshed" },
+        "dired-open-directory" | "dired-find-file" => app.ask(.Open, "Find path: "),
+        "dired-other-window" | "find-file-other-window" => app.ask(.OpenOther, "Find path in other window: "),
+        "dired-goto-file" => app.ask(.Goto, "Go to file: "),
+        "dired-filter" => app.ask(.Filter, "Filter: ", app.dir().filter.clone()),
+        "dired-mark" | "dired-unmark" | "dired-flag-file-deletion" => {
+            let mark: Mark = if command == "dired-mark" { .Selected }
+                else if command == "dired-flag-file-deletion" { .Delete } else { .None }
+            app.dirs[index].mark_point(mark)
+            app.dirs[index].step(1)
+        },
+        "dired-unmark-backward" => {
+            app.dirs[index].step(-1)
+            app.dirs[index].mark_point(.None)
+        },
+        "dired-unmark-all-marks" | "dired-toggle-marks" => {
+            let i = 1u64
+            while i < app.dir().visible.len() {
+                let path = app.dir().entries[app.dir().visible[i]].path.clone()
+                let mark = app.dir().mark_at(path)
+                if mark == .Selected { let _ = app.dirs[index].marks.remove(path) }
+                else if mark == .None && command == "dired-toggle-marks" {
+                    app.dirs[index].marks.insert(move path, .Selected)
+                }
+                i += 1
+            }
+        },
+        "dired-do-flagged-delete" => app.flagged_plan(.Trash),
+        "dired-do-flagged-delete-permanently" => app.flagged_plan(.Delete),
+        "dired-do-copy" | "dired-do-rename" => {
+            let other = if app.panes.len() > 1 {
+                let path = app.dirs[app.panes[app.other_index()].dir].path
+                "$path/"
+            } else { "" }
+            if command == "dired-do-copy" { app.ask(.Copy, "Copy to: ", other) }
+            else { app.ask(.Move, "Move to: ", other) }
+        },
+        "dired-do-chmod" => app.ask(.Chmod, "Permissions: "),
+        "dired-create-directory" => app.ask(.Mkdir, "Make directory: "),
+        "dired-mark-files-regexp" => app.ask(.MarkRegex, "Mark regexp: "),
+        "dired-flag-files-regexp" => app.ask(.FlagRegex, "Flag regexp: "),
+        "dired-unmark-files-regexp" => app.ask(.UnmarkRegex, "Unmark regexp: "),
+        "dired-mark-files-where" => app.ask(.WhereMark, "Mark where: "),
+        "dired-flag-files-where" => app.ask(.WhereFlag, "Flag where: "),
+        "dired-unmark-files-where" => app.ask(.WhereUnmark, "Unmark where: "),
+        "dired-do-rename-regexp" => app.ask(.RenameRegex, "Rename regexp: "),
+        "dired-toggle-hidden" => {
+            let selected = app.dir().current().path.clone()
+            app.dirs[index].hidden = !app.dir().hidden
+            app.dirs[index].rebuild(selected)
+        },
+        "dired-sort-toggle-or-edit" => {
+            let sort: Sort = match current_sort { .Name => .Natural, .Natural => .Time, .Time => .Size, .Size => .Extension, .Extension => .Name }
+            app.sort_by(sort, reverse, dirs_first)
+        },
+        "dired-sort-by-name" | "dired-sort-by-natural" | "dired-sort-by-size" | "dired-sort-by-time" | "dired-sort-by-extension" => {
+            let sort: Sort = match command {
+                "dired-sort-by-size" => .Size, "dired-sort-by-time" => .Time,
+                "dired-sort-by-extension" => .Extension, "dired-sort-by-natural" => .Natural, _ => .Name,
+            }
+            app.sort_by(sort, reverse, dirs_first)
+        },
+        "dired-sort-reverse" => app.sort_by(current_sort, !reverse, dirs_first),
+        "dired-sort-toggle-dirs-first" => app.sort_by(current_sort, reverse, !dirs_first),
+        "dired-undo" => app.undo_last()?,
+        "execute-extended-command" => app.ask(.Command, "M-x "),
+        "help-for-help" => app.show_text("*Help*", help_lines()),
+        "view-messages" => app.show_text("*Messages*", app.messages.clone()),
+        "view-diagnostics" => app.show_text("*Diagnostics*", app.config.diagnostics.clone()),
+        "dired-reload-config" => { app.config = load_config(); app.refresh_git() },
+        "switch-to-buffer" => app.ask(.Buffer, "Switch buffer: "),
+        "switch-to-buffer-other-window" => app.ask(.BufferOther, "Switch buffer in other window: "),
+        "split-window-below" => app.split(false),
+        "split-window-right" => app.split(true),
+        "other-window" => { if app.panes.len() > 1 { app.other() } },
+        "delete-window" => app.close_other(false),
+        "delete-other-windows" => app.close_other(true),
+        "scroll-other-window" | "scroll-other-window-down" => {
+            if app.panes.len() > 1 {
+                let amount = if command == "scroll-other-window" { app.page.to_i64() } else { -app.page.to_i64() }
+                let focus = app.focus
+                app.other()
+                app.step(amount)
+                app.focus = focus
+            }
+        },
+        "isearch-forward" => app.ask(.Search, "I-search: "),
+        "isearch-backward" => app.ask(.SearchBack, "I-search backward: "),
+        "dired-search-files-content" => app.ask(.Contents, "Search file contents: "),
+        "dired-do-shell-command-in-shell" => app.ask(.ShellProgram, "[SHELL MODE] Command: "),
+        "dired-do-shell-command" => app.ask(.Program, "Run program: "),
+        "dired-do-async-shell-command" => app.ask(.AsyncProgram, "Run in background: "),
+        "process-kill" => { if app.process_live { app.cancel_process = true } },
+        "dired-open-with" => app.ask(.OpenWith, "Open with: "),
+        "dired-copy-name" | "dired-copy-path" => {
+            let paths = Vec.new<str>()
+            for entry in app.dir().targets(.Selected, true) {
+                paths.push(if command == "dired-copy-name" { entry.name.clone() } else { entry.path.clone() })
+            }
+            std.sys.Stdio.write_out(terminal.clip_seq(std.text.join(paths, "\n")))?
+            app.tell("Copied to clipboard")
+        },
+        "dired-bookmark-set" => app.ask(.Bookmark, "Bookmark name: ", basename(app.dir().path)),
+        "dired-bookmark-delete" => app.ask(.DeleteBookmark, "Delete bookmark: "),
+        "jump-to-directory" => app.ask(.Jump, "Jump to bookmark or directory: "),
+        "jump-to-directory-other-window" => app.ask(.JumpOther, "Jump in other window: "),
+        "load-style" => app.ask(.Style, "UI style: ", app.config.style.clone()),
+        "load-theme" => app.ask(.Theme, "Theme: ", app.config.theme.clone()),
+        "wdired-toggle-edit" => { app.dirs[index].finish_scan()?; app.begin_edit() },
+        "cycle-style" => {
+            app.config.style = match app.config.style { "clean" => "rich", "rich" => "minimal", _ => "clean" }
+        },
+        "cycle-theme" => {
+            let choices = theme_names()
+            let i = 0u64
+            while i < choices.len() {
+                if choices[i] == app.config.theme { break }
+                i += 1
+            }
+            app.config.theme = choices[(i + 1) % choices.len()].clone()
+        },
+        "dired-git-ui" => {
+            if app.config.git_ui.is_empty() {
+                let tool = std.sys.Env.var("PATH") ?? ""
+                let found = false
+                for dir in tool.split(":") {
+                    let path = std.path.join(dir, "lazygit")
+                    if std.sys.Fs.exists(path)? { found = true; break }
+                }
+                if found { app.launch = ["lazygit"] } else { app.git_status()? }
+            } else { app.launch = app.config.git_ui.clone() }
+        },
+        "dired-open-terminal" => {
+            let template: Vec<str> = if !app.config.terminal.is_empty() { app.config.terminal.clone() }
+                else if std.os.target() is .MacOs { ["open", "-a", "Terminal", "{dir}"] }
+                else { [std.sys.Env.var("TERMINAL") ?? "x-terminal-emulator"] }
+            let _ = run_argv(expand_args(template, Vec.new(), 0, app.dir().path), app.dir().path)?
+        },
+        "dired-shell-here" => {
+            let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+            app.launch = [shell]
+        },
+        _ => app.tell("Unknown command: $command"),
+    }
+}
+
+pub fn App.git_status(mut app: App) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, app.dir().path)
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--short")
+    std.sys.arg(mut cmd, "--branch")
+    let out = std.sys.Process.run(cmd)?
+    app.show_text("*Git Status*", out.stdout.lines())
+}
+
+pub fn App.begin_edit(mut app: App) {
+    app.names.clear()
+    let i = 1u64
+    while i < app.dir().visible.len() {
+        app.names.push(app.dir().entries[app.dir().visible[i]].name.clone())
+        i += 1
+    }
+    if app.names.is_empty() { app.tell("No names to edit"); return }
+    app.edit_point = if app.dir().point > 0 { app.dir().point - 1 } else { 0 }
+    app.edit_cursor = app.names[app.edit_point].len()
+    app.editing = true
+}
+
+pub fn valid_name(name: str) -> bool {
+    name != "" && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+}
+
+pub fn App.finish_edit(mut app: App) {
+    let changes = Vec.new<Change>()
+    let i = 0u64
+    while i < app.names.len() {
+        let item = app.dir().entries[app.dir().visible[i + 1]]
+        let name = app.names[i]
+        if name != item.name {
+            if !valid_name(name) { app.tell("Each row must contain a valid file name"); return }
+            changes.push(change_for(.Move, item, std.path.join(parent(item.path), name), ""))
+        }
+        i += 1
+    }
+    app.return_to_edit = !changes.is_empty()
+    app.editing = changes.is_empty()
+    app.begin_plan(move changes)
+}

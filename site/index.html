@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Bird is a terminal directory editor written in Blood, with the keyboard-driven workflow of Emacs Dired.">
+  <meta name="theme-color" content="#090909">
+  <title>Bird — A terminal directory editor</title>
+  <link rel="icon" type="image/png" href="assets/bird.png">
+  <link rel="stylesheet" href="style.css">
+  <script src="demo.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header shell">
+    <a class="brand" href="#" aria-label="Bird home">bird<span>.</span></a>
+    <nav aria-label="Main navigation">
+      <a href="#try">Try it</a>
+      <a href="#keys">Keys</a>
+      <a class="nav-build" href="#build">Build <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero shell" aria-labelledby="title">
+      <div class="hero-copy">
+        <p class="meta"><span></span> TERMINAL DIRECTORY EDITOR</p>
+        <h1 id="title">BIRD<span>.</span></h1>
+        <p class="deck">Work with files at the speed of your keyboard.</p>
+        <p class="intro">The Emacs Dired workflow in a standalone terminal app. Written in <a href="https://blood-lang.org/">Blood</a> for macOS and Linux.</p>
+        <div class="actions">
+          <a class="button primary" href="#build">Build Bird <span aria-hidden="true">↗</span></a>
+          <a class="button secondary" href="#try">Try the keys <span aria-hidden="true">↓</span></a>
+        </div>
+      </div>
+      <img class="mascot" src="assets/bird.png" width="1077" height="996" alt="Engraved black-and-white bird with a crimson drop at its beak">
+    </section>
+
+    <section class="demo-section shell" id="try" aria-labelledby="demo-title">
+      <div class="section-heading"><h2 id="demo-title">A directory, at your fingertips.</h2><span>INTERACTIVE DEMO</span></div>
+      <div class="terminal" id="demo" tabindex="0" aria-label="Bird keyboard demo" aria-describedby="demo-hint">
+        <div class="terminal-bar"><span><i></i> bird</span><span>~/field-notes</span></div>
+        <div class="rows" id="rows">
+          <div class="file"><button data-file="0" aria-pressed="false"><span class="marker"></span><span class="directory">../</span></button></div>
+          <div class="file"><button data-file="1" aria-pressed="false"><span class="marker"></span><span class="directory">archive/</span></button></div>
+          <div class="file"><button data-file="2" aria-pressed="false"><span class="marker"></span><span>observations.md</span><small>2.4 KiB</small></button></div>
+          <div class="file"><button data-file="3" aria-pressed="false"><span class="marker"></span><span>migration.csv</span><small>18 KiB</small></button></div>
+          <div class="file"><button data-file="4" aria-pressed="false"><span class="marker"></span><span>species.toml</span><small>640 B</small></button></div>
+        </div>
+        <p class="terminal-status" id="demo-status" aria-live="polite"></p>
+        <div class="controls">
+          <button type="button" data-action="up"><kbd>↑</kbd> Up</button>
+          <button type="button" data-action="down"><kbd>↓</kbd> Down</button>
+          <button type="button" data-action="mark"><kbd>m</kbd> Mark</button>
+          <button type="button" data-action="preview"><kbd>C</kbd> Preview copy</button>
+        </div>
+      </div>
+      <p id="demo-hint" class="caption">Focus the demo to use the keys. It uses sample files.</p>
+    </section>
+
+    <section class="shell split" id="keys" aria-labelledby="keys-title">
+      <div><p class="meta">THE WORKFLOW</p><h2 id="keys-title">A few useful keys.</h2></div>
+      <dl class="key-list">
+        <div><dt><kbd>Ctrl+s</kbd></dt><dd>Find a filename as you type.</dd></div>
+        <div><dt><kbd>m</kbd> <kbd>u</kbd></dt><dd>Mark or unmark files for an operation.</dd></div>
+        <div><dt><kbd>C</kbd> <kbd>R</kbd></dt><dd>Preview a copy or move before applying it.</dd></div>
+        <div><dt><kbd>Ctrl+x Ctrl+q</kbd></dt><dd>Edit filenames directly in Wdired.</dd></div>
+        <div><dt><kbd>Ctrl+x u</kbd></dt><dd>Undo the last reversible operation.</dd></div>
+      </dl>
+    </section>
+
+    <section class="shell split build" id="build" aria-labelledby="build-title">
+      <div><p class="meta">GET STARTED</p><h2 id="build-title">Build Bird.</h2></div>
+      <div>
+        <p>With <a href="https://blood-lang.org/">Blood 0.0.23</a> and Clang installed, run these commands from the project directory.</p>
+        <div class="code-block"><pre id="build-commands">blood pkg fetch
+blood build -o bird
+./bird</pre><button type="button" id="copy">Copy</button></div>
+        <p class="caption">Press <kbd>?</kbd> in Bird for the full key reference.</p>
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer shell"><span>bird.</span><a href="https://blood-lang.org/">Built with Blood ↗</a></footer>
+</body>
+</html>

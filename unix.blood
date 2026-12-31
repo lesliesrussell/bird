@@ -1,0 +1,75 @@
+namespace bird
+
+extern service UnixFiles {
+    @target(os: "linux")
+    fn linux_rename(dir: i32, @ptr source: [u8], other_dir: i32, @ptr target: [u8], flags: u32)
+        -> i32 fails { std.os.Errno } = "renameat2";
+    @target(os: "macos")
+    fn mac_rename(dir: i32, @ptr source: [u8], other_dir: i32, @ptr target: [u8], flags: u32)
+        -> i32 fails { std.os.Errno } = "renameatx_np";
+    fn realpath(@ptr path: [u8], @ptr mut resolved: [u8]) -> std.ffi.Ptr<u8> = "realpath";
+    fn readlink(@ptr path: [u8], @ptr mut out: [u8], size: u64) -> i64 fails { std.os.Errno } = "readlink";
+    fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+pub fn rename_exclusive(source: str, target: str) needs { UnixFiles } fails { std.sys.IoError } {
+    let from = c_path(source)?
+    let to = c_path(target)?
+    try {
+            let dir = std.os.AT_FDCWD
+            if std.os.target() is .MacOs {
+                let _ = UnixFiles.mac_rename(dir, from.view_of(), dir, to.view_of(), std.os.RENAME_EXCL)?
+            } else if std.os.target() is .Linux {
+                let _ = UnixFiles.linux_rename(dir, from.view_of(), dir, to.view_of(), std.os.RENAME_NOREPLACE)?
+            } else {
+                fail std.os.Errno { code: std.os.ENOSYS }
+            }
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, target) }
+}
+
+pub fn set_mode(path: str, mode: u32) needs { UnixFiles } fails { std.sys.IoError } {
+    let raw = c_path(path)?
+    try { let _ = UnixFiles.chmod(raw.view_of(), mode)? }
+    catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+fn c_path(path: str) -> std.bytes.Bytes fails { std.sys.IoError } {
+    let path_bytes = os_path(path)
+    if path_bytes.has_nul() { fail std.sys.io_of(std.os.EINVAL, show_path(path)) }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(path_bytes.view_of())
+    bytes.push_byte(0)
+    bytes
+}
+
+
+pub fn read_link_bytes(path: str) -> std.bytes.Bytes needs { UnixFiles } fails { std.sys.IoError } {
+    let raw = c_path(path)?
+    let out = [0u8; 4096]
+    let length = try { UnixFiles.readlink(raw.view_of(), mut out, out.len)? }
+        catch { std.os.Errno { code } => fail std.sys.io_of(code, show_path(path)) }
+    if length.to_u64() >= out.len { fail std.sys.io_of(std.os.ENAMETOOLONG, show_path(path)) }
+    let value = std.bytes.Bytes.new()
+    value.push_bytes(out[0..length.to_u64()])
+    value
+}
+
+pub fn copy_link(source: str, target: str) needs { UnixFiles } fails { std.sys.IoError } {
+    let value = read_link_bytes(source)?
+    value.push_byte(0)
+    let path = c_path(target)?
+    try { let _ = UnixFiles.symlink(value.view_of(), path.view_of())? }
+    catch { std.os.Errno { code } => fail std.sys.io_of(code, show_path(target)) }
+}
+
+
+pub fn canonical_bytes(path: str) -> str needs { UnixFiles } fails { std.sys.IoError } {
+    let raw = c_path(path)?
+    let buffer = [0u8; 4096]
+    let value = UnixFiles.realpath(raw.view_of(), mut buffer)
+    if value.is_null() { fail std.sys.io_of(std.os.EINVAL, show_path(path)) }
+    let end = std.bytes.find_byte(buffer, 0, buffer.len, 0)
+    if end == buffer.len { fail std.sys.io_of(std.os.ENAMETOOLONG, show_path(path)) }
+    encode_path(buffer[0..end])
+}

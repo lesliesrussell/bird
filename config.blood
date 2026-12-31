@@ -1,0 +1,156 @@
+namespace bird
+
+pub struct Opener {
+    name: str,
+    extensions: Vec<str>,
+    argv: Vec<str>,
+    terminal: bool,
+}
+
+pub struct Config {
+    hidden: bool = true,
+    sort: Sort = .Name,
+    reverse: bool = false,
+    dirs_first: bool = true,
+    mono: bool = false,
+    style: str = "clean",
+    theme: str = DEFAULT_THEME,
+    roles: Map<str, RoleStyle> = Map.new(),
+    glyphs: Map<str, str> = Map.new(),
+    borders: Option<bool> = .None,
+    icons: Option<bool> = .None,
+    columns: Vec<str> = ["git", "permissions", "size", "mtime"],
+    bindings: Map<str, str> = Map.new(),
+    key_exec: Map<str, Vec<str>> = Map.new(),
+    openers: Vec<Opener> = Vec.new(),
+    open_with: Vec<Opener> = Vec.new(),
+    git_enabled: bool = true,
+    git_ui: Vec<str> = Vec.new(),
+    shell: str = "/bin/sh",
+    search: Vec<str> = ["rg", "--json", "--smart-case", "-e"],
+    persist_history: bool = true,
+    terminal: Vec<str> = Vec.new(),
+    diagnostics: Vec<str> = Vec.new(),
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    let explicit = std.sys.Env.var("BIRD_CONFIG") ?? (std.sys.Env.var("DIRED_CONFIG") ?? "")
+    if explicit != "" { return explicit }
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".config")
+    std.path.join(base, "bird/config.toml")
+}
+
+fn strings(value: toml.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if value.get_array(key) is .Some(values) {
+        for item in values {
+            if item is .Str { v } { out.push(v.clone()) }
+            else { return Vec.new() }
+        }
+    }
+    out
+}
+
+fn known_command(command: str) -> bool {
+    for binding in bindings() { if binding.command == command { return true } }
+    extra_commands().contains(command)
+}
+
+fn read_openers(root: toml.Value, key: str, mut errors: Vec<str>) -> Vec<Opener> {
+    let result = Vec.new<Opener>()
+    if root.get_array(key) is .Some(values) {
+        for value in values {
+            let argv = strings(value, "command")
+            let name = value.get_str("name") ?? ""
+            if argv.is_empty() || (key == "open_with" && name == "") {
+                errors.push("[$key] needs a nonempty command and open-with entries need a name")
+            } else {
+                result.push(Opener { name: move name, extensions: strings(value, "extensions"),
+                    argv: move argv, terminal: value.get_bool("terminal") ?? false })
+            }
+        }
+    }
+    result
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let config = Config { mono: std.sys.Env.var("NO_COLOR").is_some() }
+    let path = config_path()
+    let root = try { toml.parse(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { config.diagnostics.push("$path: $kind") }
+            return config
+        },
+        std.Malformed {} => { config.diagnostics.push("$path: invalid UTF-8"); return config },
+        toml.Error { line, col, msg, .. } => { config.diagnostics.push("$path:$line:$col: $msg"); return config },
+    }
+    if root.get_table("display") is .Some(display) {
+        config.hidden = display.get_bool("show_hidden") ?? true
+        config.reverse = display.get_bool("reverse") ?? false
+        let sort = display.get_str("sort") ?? "name"
+        config.sort = match sort {
+            "name" => .Name, "natural" => .Natural, "size" => .Size, "time" => .Time,
+            "extension" => .Extension, _ => { config.diagnostics.push("Unknown sort order: $sort"); Sort.Name },
+        }
+        config.dirs_first = display.get_bool("dirs_first") ?? true
+        config.style = display.get_str("style") ?? "clean"
+        if config.style != "clean" && config.style != "rich" && config.style != "minimal" {
+            config.diagnostics.push("Unknown display style: ${config.style}")
+            config.style = "clean"
+        }
+        if display.get_array("columns").is_some() { config.columns = strings(display, "columns") }
+        if display.get_table("ui") is .Some(ui) {
+            config.borders = ui.get_bool("borders")
+            config.icons = ui.get_bool("icons")
+        }
+    }
+    if root.get_table("theme") is .Some(theme) {
+        let name = theme.get_str("name") ?? DEFAULT_THEME
+        if theme_names().contains(name) { config.theme = move name }
+        else { config.diagnostics.push("Unknown theme: $name") }
+        load_roles(theme, mut config)
+    }
+    if root.get_array("keymap") is .Some(values) {
+        for item in values {
+            let mode = item.get_str("mode") ?? "dired"
+            let key = item.get_str("key") ?? ""
+            let command = item.get_str("command") ?? ""
+            let argv = strings(item, "exec")
+            if key == "" || (mode != "dired" && mode != "global" && mode != "text") {
+                config.diagnostics.push("Invalid keymap entry: $mode $key")
+                continue
+            }
+            let parts = Vec.new<str>()
+            for part in key.trim().split(" ") { if part != "" { parts.push(part.clone()) } }
+            let chord = std.text.join(parts, " ")
+            let seq = "$mode:$chord"
+            if config.bindings.contains(seq) || config.key_exec.contains(seq) {
+                config.diagnostics.push("Duplicate chord: $chord")
+            }
+            if command != "" && known_command(command) {
+                let _ = config.key_exec.remove(seq)
+                config.bindings.insert(move seq, move command)
+            } else if !argv.is_empty() {
+                let _ = config.bindings.remove(seq)
+                config.key_exec.insert(move seq, move argv)
+            } else if item.get_str("plugin") is .Some(plugin) {
+                config.bindings.insert(move seq, "plugin:$plugin")
+            } else if command != "" { config.diagnostics.push("Unknown command: $command") }
+            else { config.diagnostics.push("Invalid key binding for $key") }
+        }
+    }
+    config.openers = read_openers(root, "opener", mut config.diagnostics)
+    config.open_with = read_openers(root, "open_with", mut config.diagnostics)
+    if root.get_table("git") is .Some(git) {
+        config.git_ui = strings(git, "ui")
+        config.git_enabled = git.get_bool("enabled") ?? true
+    }
+    if root.get_table("terminal") is .Some(term) { config.terminal = strings(term, "command") }
+    if root.get_table("shell") is .Some(shell) { config.shell = shell.get_str("shell") ?? "/bin/sh" }
+    if root.get_table("search") is .Some(search) {
+        let argv = strings(search, "command")
+        if !argv.is_empty() { config.search = move argv }
+    }
+    if root.get_table("safety") is .Some(safety) { config.persist_history = safety.get_bool("persist_history") ?? true }
+    config
+}

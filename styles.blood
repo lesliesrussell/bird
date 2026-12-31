@@ -1,0 +1,117 @@
+namespace bird
+
+pub const DEFAULT_THEME: str = "blood"
+
+const BLOOD_GROUND: u64 = 0x090909
+const BLOOD_PANEL: u64 = 0x131211
+const BLOOD_TEXT: u64 = 0xe2e2e2
+const BLOOD_RED: u64 = 0xdc1f3a
+const BLOOD_SAND: u64 = 0xd1bc8c
+const BLOOD_STONE: u64 = 0xa8a195
+
+pub struct RoleStyle {
+    fg: Option<terminal.Color> = .None,
+    bg: Option<terminal.Color> = .None,
+    set: u16 = 0,
+    clear: u16 = 0,
+}
+
+fn nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    let c = std.text.ascii_lower(b)
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+pub fn parse_color(text: str) -> Option<terminal.Color> {
+    if text == "default" { return .Some(.Default) }
+    if text.len() != 7 || !text.starts_with("#") { return .None }
+    let channels = [0u8; 3]
+    let i = 0u64
+    while i < 3 {
+        let .Some(hi) = nibble(text.byte(i * 2 + 1)) else { return .None }
+        let .Some(lo) = nibble(text.byte(i * 2 + 2)) else { return .None }
+        channels[i] = hi * 16u8 + lo
+        i += 1
+    }
+    .Some(.Rgb { r: channels[0], g: channels[1], b: channels[2] })
+}
+
+pub fn load_roles(theme: toml.Value, mut config: Config) {
+    if theme.get_table("colors") is .Some(toml.Value.Table { entries }) {
+        for role in entries {
+            if role.value is .Str { v } && parse_color(v) is .Some(color) {
+                config.roles.insert(role.key.clone(), RoleStyle { fg: .Some(color) })
+            } else { config.diagnostics.push("Invalid theme color: ${role.key}") }
+        }
+    }
+    if theme.get_table("styles") is .Some(toml.Value.Table { entries }) {
+        for role in entries {
+            let style = config.roles.lookup(role.key) ?? RoleStyle {}
+            if role.value.get_str("fg") is .Some(fg) {
+                style.fg = parse_color(fg)
+                if style.fg.is_none() { config.diagnostics.push("Invalid foreground: ${role.key}") }
+            }
+            if role.value.get_str("bg") is .Some(bg) {
+                style.bg = parse_color(bg)
+                if style.bg.is_none() { config.diagnostics.push("Invalid background: ${role.key}") }
+            }
+            for flag in ["bold", "dim", "italic", "underline", "reversed"] {
+                let mask = match flag {
+                    "bold" => terminal.ATTR_BOLD.bits, "dim" => terminal.ATTR_DIM.bits,
+                    "italic" => terminal.ATTR_ITALIC.bits, "underline" => terminal.ATTR_UNDERLINE.bits,
+                    _ => terminal.ATTR_REVERSE.bits,
+                }
+                if role.value.get_bool(flag) is .Some(value) {
+                    if value { style.set = style.set | mask }
+                    else { style.clear = style.clear | mask }
+                }
+            }
+            config.roles.insert(role.key.clone(), move style)
+        }
+    }
+    if theme.get_table("glyphs") is .Some(toml.Value.Table { entries }) {
+        for glyph in entries {
+            if glyph.value is .Str { v } && v != "" { config.glyphs.insert(glyph.key.clone(), v.clone()) }
+        }
+    }
+}
+
+fn rgb(hex: u64) -> terminal.Color {
+    .Rgb { r: ((hex >> 16) & 255).to_u8(), g: ((hex >> 8) & 255).to_u8(), b: (hex & 255).to_u8() }
+}
+
+fn blood_style(role: str, fallback: terminal.Style) -> terminal.Style {
+    let surface = if fallback.bg == .Default { rgb(BLOOD_GROUND) } else { fallback.bg }
+    let (fg, bg) = match role {
+        "header" => (rgb(0xf0f0f0), rgb(BLOOD_PANEL)),
+        "inactive" => (rgb(BLOOD_STONE), rgb(BLOOD_PANEL)),
+        "status" => (rgb(0xffffff), rgb(BLOOD_RED)),
+        "prompt" => (rgb(BLOOD_SAND), rgb(BLOOD_PANEL)),
+        "point" => (fallback.fg, rgb(0x39131a)),
+        "directory" | "changed" => (rgb(0xff6376), surface),
+        "symlink" | "special" | "dim" => (rgb(BLOOD_STONE), surface),
+        "marked" | "executable" | "warning" | "conflict" => (rgb(BLOOD_SAND), surface),
+        "flagged" | "error" => (rgb(0xff6376), surface),
+        _ => (rgb(BLOOD_TEXT), surface),
+    }
+    let attr = if role == "point" || role == "status" || role == "prompt" {
+        terminal.Attr { bits: (fallback.attr.bits & ~terminal.ATTR_REVERSE.bits) | terminal.ATTR_BOLD.bits }
+    } else { fallback.attr }
+    terminal.Style { fg, bg, attr }
+}
+
+pub fn role_style(config: Config, role: str, fallback: terminal.Style) -> terminal.Style {
+    let mono = config.mono || config.theme == "mono"
+    let base = if !mono && config.theme == DEFAULT_THEME { blood_style(role, fallback) } else { fallback }
+    let override = config.roles.lookup(role) ?? RoleStyle {}
+    terminal.Style {
+        fg: if mono { .Default } else { override.fg ?? base.fg },
+        bg: if mono { .Default } else { override.bg ?? base.bg },
+        attr: terminal.Attr { bits: (base.attr.bits & ~override.clear) | override.set },
+    }
+}
+
+pub fn glyph(config: Config, key: str, fallback: str) -> str {
+    config.glyphs.lookup(key) ?? fallback.clone()
+}

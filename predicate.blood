@@ -1,0 +1,116 @@
+namespace bird
+
+@derive(Copy, Eq)
+pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge, Regex }
+
+pub struct BadPredicate { message: str }
+
+pub enum Term {
+    Size { comparison: Compare, bytes: f64 },
+    Age { comparison: Compare, seconds: f64 },
+    Kind { comparison: Compare, value: str },
+    Extension { comparison: Compare, values: Vec<str> },
+    Name { matcher: regex.PcreMatcher },
+}
+
+fn compare_value(op: Compare, a: f64, b: f64) -> bool {
+    match op {
+        .Eq => a == b, .Ne => a != b, .Lt => a < b, .Le => a <= b,
+        .Gt => a > b, .Ge => a >= b, .Regex => false,
+    }
+}
+
+fn quantity(value: str, age: bool) -> f64 fails { BadPredicate } {
+    let end = 0u64
+    while end < value.len() {
+        let b = value.byte(end)
+        if (b < 48u8 || b > 57u8) && b != 46u8 { break }
+        end += 1
+    }
+    let unit = std.text.ascii_lower_str(value[end..value.len()].clone())
+    let amount = try { std.num.parse_f64(value[0..end])? } catch {
+        std.Malformed {} => fail BadPredicate { message: "Expected a number before the unit" }
+    }
+    let scale: f64 = if age {
+        match unit {
+            "s" => 1.0, "m" => 60.0, "h" => 3600.0, "d" => 86400.0,
+            "w" => 604800.0, "y" => 31536000.0, _ => 0.0,
+        }
+    } else {
+        match unit {
+            "" | "b" => 1.0, "k" => 1024.0, "m" => 1048576.0, "g" => 1073741824.0,
+            "t" => 1099511627776.0, _ => 0.0,
+        }
+    }
+    if scale == 0.0 { fail BadPredicate { message: "Unknown or missing unit: $unit" } }
+    amount * scale
+}
+
+fn term(word: str) -> Term fails { BadPredicate, regex.Refused } {
+    let at = 0u64
+    while at < word.len() {
+        let b = word.byte(at)
+        if b == 60u8 || b == 62u8 || b == 61u8 || b == 33u8 || b == 126u8 { break }
+        at += 1
+    }
+    let field = word[0..at]
+    let rest = word[at..word.len()]
+    let (comparison, width) = if rest.starts_with("!=") { (Compare.Ne, 2u64) }
+        else if rest.starts_with("<=") { (Compare.Le, 2u64) }
+        else if rest.starts_with(">=") { (Compare.Ge, 2u64) }
+        else if rest.starts_with("<") { (Compare.Lt, 1u64) }
+        else if rest.starts_with(">") { (Compare.Gt, 1u64) }
+        else if rest.starts_with("=") { (Compare.Eq, 1u64) }
+        else if rest.starts_with("~") { (Compare.Regex, 1u64) }
+        else { fail BadPredicate { message: "Expected a comparison such as size>10M" } }
+    let value = rest[width..rest.len()].clone()
+    if value == "" { fail BadPredicate { message: "Comparison has no value" } }
+    match field {
+        "size" if comparison != .Regex => .Size { comparison, bytes: quantity(value, false)? },
+        "age" if comparison != .Regex => .Age { comparison, seconds: quantity(value, true)? },
+        "type" if comparison == .Eq || comparison == .Ne => {
+            if value != "file" && value != "dir" && value != "link" && value != "exec" {
+                fail BadPredicate { message: "Type must be file, dir, link or exec" }
+            }
+            .Kind { comparison, value: value.clone() }
+        },
+        "ext" if comparison == .Eq || comparison == .Ne => .Extension { comparison,
+            values: std.text.ascii_lower_str(value).split(",") },
+        "name" if comparison == .Regex => .Name { matcher: regex.compile_pcre(value)? },
+        _ => fail BadPredicate { message: "Expected size, age, type, ext or name with a supported operator" },
+    }
+}
+
+pub fn predicate(input: str) -> Vec<Term> fails { BadPredicate, regex.Refused } {
+    let terms = Vec.new<Term>()
+    for word in input.trim().split(" ") {
+        if word != "" { terms.push(term(word)?) }
+    }
+    if terms.is_empty() { fail BadPredicate { message: "Enter at least one condition" } }
+    terms
+}
+
+pub fn matches_predicate(terms: Vec<Term>, item: Entry, now: i64) -> bool {
+    for part in terms {
+        let matched = match part {
+            .Size { comparison, bytes } => compare_value(comparison, item.size.to_f64(), bytes),
+            .Age { comparison, seconds } => {
+                let age = std.num.max(0.0, (now.to_f64() - item.modified.to_f64()) / 1000000000.0)
+                compare_value(comparison, age, seconds)
+            },
+            .Kind { comparison, value } => {
+                let eq = match value {
+                    "file" => item.kind == .File, "dir" => item.kind == .Dir,
+                    "link" => item.kind == .Symlink, _ => item.kind == .File && (item.mode & 73u16) != 0,
+                }
+                eq == (comparison == .Eq)
+            },
+            .Extension { comparison, values } => {
+                values.contains(std.text.ascii_lower_str(extension(item.name))) == (comparison == .Eq)
+            },
+            .Name { matcher } => matcher.find(item.name).is_some(),
+        }
+        if !matched { return false }
+    }
+    true
+}

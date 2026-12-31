@@ -1,0 +1,82 @@
+namespace bird
+
+test "natural sorting compares digit runs without integer overflow" {
+    assert natural_order("file2", "file10") == .Less
+    assert natural_order("file99999999999999999999", "file100000000000000000000") == .Less
+    assert natural_order("v0001-a", "v1-b") == .Less
+}
+
+test "prompt edits respect UTF-8 scalar boundaries" {
+    assert previous_char("aé🙂", 7) == 3
+    assert next_char("aé🙂", 3) == 7
+    assert replace_span("aé🙂", 1, 3, "e") == "ae🙂"
+    let candidates: Vec<str> = ["école", "écart", "échafaud"]
+    assert common_prefix(candidates) == "éc"
+}
+
+test "plain command parsing keeps quoted words and uses no shell expansion" {
+    let argv = split_words("printf 'two words' \"$$(echo sample)\" '' escaped\\ space")
+    assert argv.len() == 5
+    assert argv[1] == "two words"
+    assert argv[2] == "$$(echo sample)"
+    assert argv[3] == ""
+    assert argv[4] == "escaped space"
+    assert split_words("unterminated '").is_empty()
+}
+
+test "rename cycle schedules a staging path and restores the original spelling" {
+    let changes: Vec<Change> = [
+        Change { action: .Move, source: "/dir/a", target: "/dir/b", inode: 1 },
+        Change { action: .Move, source: "/dir/b", target: "/dir/a", inode: 2 },
+    ]
+    let plan = schedule_changes(changes)
+    assert plan.len() == 3
+    assert plan[0].source == "/dir/a"
+    assert plan[0].target.starts_with("/dir/.bird-rename-")
+    assert plan[1].source == "/dir/b"
+    assert plan[1].target == "/dir/a"
+    assert plan[2].source == plan[0].target
+    assert plan[2].target == "/dir/b"
+    assert plan[2].inode == 1
+}
+
+test "multiple operations targeting one name are rejected" {
+    let changes: Vec<Change> = [
+        Change { action: .Move, source: "/dir/a", target: "/dir/z" },
+        Change { action: .Move, source: "/dir/b", target: "/dir/z" },
+    ]
+    assert plan_collision(changes)
+}
+
+test "predicate combines size, extension, type and age" {
+    let terms: Option<Vec<Term>> = try (predicate("type=file size>=1K ext=log age>1s name~^report"))
+    assert terms.is_some()
+    let .Some(terms) = terms else { return }
+    let file = Entry { name: "report.LOG", kind: .File, path: "/tmp/report.LOG", size: 1024 }
+    assert matches_predicate(terms, file, 2000000000)
+    assert !matches_predicate(terms, file, 1000000000)
+}
+
+test "Git status preserves rename destination and rolls marks up directories" {
+    let info = parse_git("/repo", "## main...origin/main\0R  sub/path with space\0old\0?? new\0")
+    assert info.branch == "main...origin/main"
+    assert info.marks.lookup("/repo/sub/path with space") == .Some("R ")
+    assert info.marks.lookup("/repo/sub") == .Some("R ")
+    assert info.marks.lookup("/repo/new") == .Some("??")
+    assert !info.marks.contains("/repo/old")
+}
+
+test "raw path keys round-trip without aliasing an escaped UTF-8 filename" {
+    let original = std.bytes.Bytes.new()
+    original.push_str("/tmp/invalid-")
+    original.push_byte(255)
+    original.push_str("/child")
+    let key = encode_path(original.view_of())
+    assert key.contains("\0")
+    assert os_path(key).eq_bytes(original.view_of())
+    assert show_path(key).contains("invalid-")
+    assert os_path("/tmp/invalid-\\xff").is_valid_utf8()
+    let leaf = append_filename_suffix(basename(parent(key)), ".trashinfo")
+    assert os_path(leaf).ends_with_bytes(".trashinfo")
+    assert trash_url(key) == "/tmp/invalid-%FF/child"
+}

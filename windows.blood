@@ -1,0 +1,99 @@
+namespace bird
+
+@derive(Copy)
+pub enum Window {
+    Leaf { pane: u64 },
+    Split { first: u64, second: u64, vertical: bool },
+}
+
+pub fn App.split(mut app: App, vertical: bool) {
+    let node = leaf_node(app.windows, 0, app.focus)
+    let first = app.windows.len()
+    app.windows.push(.Leaf { pane: app.focus })
+    app.windows.push(.Leaf { pane: app.panes.len() })
+    app.windows[node] = .Split { first, second: first + 1, vertical }
+    app.panes.push(app.panes[app.focus].clone())
+}
+
+pub fn App.other(mut app: App) {
+    if app.panes.len() == 1 { app.split(true) }
+    let order = Vec.new<u64>()
+    window_order(app.windows, 0, mut order)
+    let i = 0u64
+    while i < order.len() {
+        if order[i] == app.focus {
+            app.focus = order[(i + 1) % order.len()]
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn App.other_index(app: App) -> u64 {
+    let order = Vec.new<u64>()
+    window_order(app.windows, 0, mut order)
+    let i = 0u64
+    while i < order.len() {
+        if order[i] == app.focus { return order[(i + 1) % order.len()] }
+        i += 1
+    }
+    app.focus
+}
+
+pub fn App.close_other(mut app: App, keep_focus: bool) {
+    if app.panes.len() == 1 { return }
+    if keep_focus {
+        let pane = app.panes[app.focus].clone()
+        app.windows = [.Leaf { pane: 0 }]
+        app.panes = [move pane]
+        app.focus = 0
+        return
+    }
+    let focus = app.focus
+    let replacement = app.other_index()
+    close_leaf(mut app.windows, 0, focus)
+    let _ = app.panes.try_remove(focus)
+    let i = 0u64
+    while i < app.windows.len() {
+        if app.windows[i] is .Leaf { pane } && pane > focus {
+            app.windows[i] = .Leaf { pane: pane - 1 }
+        }
+        i += 1
+    }
+    app.focus = if replacement > focus { replacement - 1 } else { replacement }
+}
+
+fn leaf_node(windows: Vec<Window>, node: u64, pane: u64) -> u64 {
+    match windows[node] {
+        .Leaf { pane: current } => if pane == current { node } else { windows.len() },
+        .Split { first, second, .. } => {
+            let left = leaf_node(windows, first, pane)
+            if left < windows.len() { left } else { leaf_node(windows, second, pane) }
+        },
+    }
+}
+
+fn window_order(windows: Vec<Window>, node: u64, mut order: Vec<u64>) {
+    match windows[node] {
+        .Leaf { pane } => order.push(pane),
+        .Split { first, second, .. } => {
+            window_order(windows, first, mut order)
+            window_order(windows, second, mut order)
+        },
+    }
+}
+
+fn close_leaf(mut windows: Vec<Window>, node: u64, pane: u64) -> bool {
+    if windows[node] is .Split { first, second, .. } {
+        if windows[first] is .Leaf { pane: left } && left == pane {
+            windows[node] = windows[second]
+            return true
+        }
+        if windows[second] is .Leaf { pane: right } && right == pane {
+            windows[node] = windows[first]
+            return true
+        }
+        return close_leaf(mut windows, first, pane) || close_leaf(mut windows, second, pane)
+    }
+    false
+}

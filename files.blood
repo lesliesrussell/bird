@@ -1,0 +1,205 @@
+namespace bird
+
+pub fn opener_matches(opener: Opener, path: str) -> bool {
+    opener.extensions.is_empty() || opener.extensions.contains(std.text.ascii_lower_str(extension(path)))
+}
+
+pub fn expand_args(template: Vec<str>, paths: Vec<str>, line: u64, dir: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let has_file = false
+    let first = paths.get_cloned(0) ?? ""
+    for arg in template {
+        if arg == "{files}" || arg == "*" {
+            for path in paths { out.push(path.clone()) }
+            has_file = true
+        } else if arg.contains("{file}") {
+            if !paths.is_empty() { out.push(arg.replace("{file}", first)) }
+            has_file = true
+        } else if arg.contains("{line}") {
+            if line > 0 { out.push(arg.replace("{line}", "$line")) }
+        } else if arg.contains("{dir}") {
+            out.push(arg.replace("{dir}", dir))
+        } else { out.push(arg.clone()) }
+    }
+    if !has_file { for path in paths { out.push(path.clone()) } }
+    out
+}
+
+pub fn App.open_file(mut app: App, path: str, line: u64)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let i = 0u64
+    while i < app.config.openers.len() {
+        let opener = app.config.openers[i]
+        if opener_matches(opener, path) {
+            let paths: Vec<str> = [path.clone()]
+            let argv = expand_args(opener.argv, paths, line, app.dir().path)
+            if opener.terminal { app.launch = move argv }
+            else { let _ = run_argv(argv, app.dir().path)? }
+            return
+        }
+        i += 1
+    }
+    let program = std.sys.Env.var("VISUAL") ?? (std.sys.Env.var("EDITOR") ?? "vi")
+    let argv = split_words(program)
+    if argv.is_empty() { argv.push("vi") }
+    if line != 0 { argv.push("+$line") }
+    argv.push(path.clone())
+    app.launch = move argv
+}
+
+pub fn run_argv(argv: Vec<str>, dir: str) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(argv[0])
+    let i = 1u64
+    while i < argv.len() { std.sys.arg(mut cmd, argv[i]); i += 1 }
+    std.sys.in_dir(mut cmd, dir)
+    run_lossless(cmd)?
+}
+
+pub fn App.template(mut app: App, template: Vec<str>, foreground: bool, output: bool)
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let paths = Vec.new<str>()
+    for item in app.dir().targets(.Selected, true) { paths.push(item.path.clone()) }
+    let per_file = false
+    let all_files = false
+    for arg in template {
+        if arg.contains("{file}") { per_file = true }
+        if arg == "{files}" || arg == "*" { all_files = true }
+    }
+    if per_file && !all_files && paths.len() > 1 && !foreground {
+        let lines = Vec.new<str>()
+        for path in paths {
+            let one: Vec<str> = [path.clone()]
+            let argv = expand_args(template, one, 0, app.dir().path)
+            let result = run_argv(argv, app.dir().path)?
+            let stdout = result.stdout.lines()
+            let stderr = result.stderr.lines()
+            lines.append_move(move stdout)
+            lines.append_move(move stderr)
+        }
+        if output { app.show_text("*Command Output*", move lines) }
+        return
+    }
+    let argv = expand_args(template, paths, 0, app.dir().path)
+    if foreground { app.launch = move argv }
+    else {
+        let result = run_argv(argv, app.dir().path)?
+        if output {
+            let body = "${result.stdout}\n${result.stderr}"
+            app.show_text("*Command Output*", body.lines())
+        }
+    }
+}
+
+pub fn preview_lines(path: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc, UnixFiles } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat_os(os_path(path))?
+    let lines = Vec.new<str>()
+    let stamp = std.time.format_rfc3339(info.modified)
+    lines.push("${show_path(path)}  ·  ${info.len} bytes  ·  $stamp")
+    lines.push("")
+    if info.kind == .Symlink {
+        lines.push("→ ${std.path.OsPath.from_owned_bytes(read_link_bytes(path)?).display_safe()}")
+        return lines
+    }
+    if info.kind == .Dir {
+        let items = list_paths(path)?
+        let i = 0u64
+        while i < items.len() && i < 200 {
+            let suffix = if items[i].kind == .Dir { "/" } else { "" }
+            lines.push("${items[i].name}$suffix")
+            i += 1
+        }
+        if i < items.len() { lines.push("… ${items.len() - i} more entries") }
+        return lines
+    }
+    if info.kind != .File { lines.push("Special file"); return lines }
+
+    let fd = std.sys.Fs.open_os(os_path(path), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if opened.kind != .File { fail std.sys.io_of(std.os.EINVAL, path) }
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Fs.read_at(fd, 0, 65536, mut bytes)?
+    let decoded = try { bytes.to_str()? } catch {
+        std.Malformed {} => {
+            let prefix = ""
+            let trim = 1u64
+            while trim <= 3 && trim < count && prefix == "" && opened.len > count {
+                prefix = try { std.text.from_utf8_slice(bytes.view_of()[0..count - trim])? }
+                    catch { std.Malformed {} => "" }
+                trim += 1
+            }
+            prefix
+        },
+    }
+    if count == 0 {
+        lines.push("Empty file")
+    } else if decoded == "" || decoded.contains("\0") {
+        lines.push("Binary file · hexadecimal preview")
+        let data = bytes.view_of()
+        let stop = std.num.min(count, 256u64)
+        let at = 0u64
+        while at < stop {
+            let end = std.num.min(at + 16, stop)
+            let row = ""
+            std.text.push_u64_pad_start(mut row, at, 6, std.text.Char(48u32))
+            row.push("  ")
+            while at < end {
+                let byte = data[at].to_u64()
+                let digits = "0123456789abcdef"
+                let hi = byte / 16
+                let lo = byte % 16
+                row.push(digits[hi..hi + 1])
+                row.push(digits[lo..lo + 1])
+                row.push(" ")
+                at += 1
+            }
+            lines.push(move row)
+        }
+        if opened.len > stop { lines.push("… preview truncated") }
+    } else {
+        let body = decoded.lines()
+        let i = 0u64
+        while i < body.len() && i < 500 { lines.push(body[i].replace("\t", "    ")); i += 1 }
+        if opened.len > count || i < body.len() { lines.push("… preview truncated") }
+    }
+    lines
+}
+
+
+pub fn raw_command(args: Vec<str>, dir: str) -> std.sys.RawCommand fails { std.sys.IoError } {
+    let argv = Vec.new<std.bytes.Bytes>()
+    for arg in args {
+        let raw = os_path(arg)
+        if raw.has_nul() { fail std.sys.io_of(std.os.EINVAL, show_path(arg)) }
+        argv.push(std.path.OsPath.into_bytes(move raw))
+    }
+    let cwd = dir.clone()
+    while cwd.contains("\0") { cwd = parent(cwd) }
+    std.sys.RawCommand { argv: move argv, cwd: move cwd }
+}
+
+
+pub fn command_has_raw(cmd: std.sys.Command) -> bool {
+    if cmd.cwd.contains("\0") || cmd.program.contains("\0") { return true }
+    for arg in cmd.args { if arg.contains("\0") { return true } }
+    false
+}
+
+pub fn run_lossless(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    if !command_has_raw(cmd) { return std.sys.Process.run(cmd)? }
+    let args: Vec<str> = [cmd.program.clone()]
+    for arg in cmd.args { args.push(arg.clone()) }
+    let raw = raw_command(args, cmd.cwd)?
+    let batch: Vec<std.sys.RawCommand> = [move raw]
+    let result = std.sys.run_bytes_batch(batch, 1)?
+    let output = result[0]
+    if output.spawn is .Some(error) { fail error.clone() }
+    let text = std.sys.Output {
+        status: output.status, stdout: std.sys.decode_utf8_lossy(output.stdout),
+        stderr: std.sys.decode_utf8_lossy(output.stderr), timed_out: output.timed_out, elapsed_ms: output.elapsed_ms,
+    }
+    if !(text.status is .Code { code: 0 }) { fail std.sys.Nonzero { output: move text } }
+    text
+}

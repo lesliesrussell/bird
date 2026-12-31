@@ -1,0 +1,172 @@
+namespace bird
+
+const USAGE: str = "usage: bird [OPTIONS] [PATH]\n\nOpen PATH in a Dired-style terminal directory buffer.\n\n  --check-config   Validate configuration and exit\n  --cwd-file FILE  Write the directory to FILE on C-c q\n  -h, --help       Show this help\n  -V, --version    Show version\n"
+
+pub fn main() -> u8 {
+    provide { UnixFiles, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+        try { start()? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bird: $kind $path")
+                1u8
+            },
+        }
+    }
+}
+
+fn start() -> u8 needs { std.sys.Clock, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.os.Libc, std.os.ExitCleanup, terminal.HostSys } fails { std.sys.IoError } {
+    let args = Vec.new<str>()
+    for arg in std.os.args_bytes() { args.push(encode_path(arg.view_of())) }
+    let path = ""
+    let check = false
+    let positional = false
+    let cwd_file = std.sys.Env.var("BIRD_CWD_FILE") ?? (std.sys.Env.var("DIRED_CWD_FILE") ?? "")
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if positional || !arg.starts_with("-") || arg == "-" {
+            if path != "" { std.sys.Stdio.eprintln("bird: only one PATH may be given"); return 2 }
+            path = arg.clone()
+        } else if arg == "--" { positional = true }
+        else if arg == "-h" || arg == "--help" { std.sys.Stdio.write_out(USAGE)?; return 0 }
+        else if arg == "-V" || arg == "--version" { std.sys.Stdio.write_out("bird 0.1.0\n")?; return 0 }
+        else if arg == "--check-config" { check = true }
+        else if arg == "--cwd-file" {
+            i += 1
+            if i >= args.len() { std.sys.Stdio.eprintln("bird: --cwd-file needs a FILE"); return 2 }
+            cwd_file = args[i].clone()
+        } else if arg.starts_with("--cwd-file=") { cwd_file = arg[11..arg.len()].clone() }
+        else { std.sys.Stdio.eprintln("bird: unknown option $arg"); return 2 }
+        i += 1
+    }
+
+    let config = load_config()
+    if check {
+        for message in config.diagnostics { std.sys.Stdio.eprintln(message) }
+        std.sys.Stdio.write_out("${config_path()}: ${config.diagnostics.len()} problem(s)\n")?
+        return if config.diagnostics.is_empty() { 0 } else { 1 }
+    }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("bird requires a terminal")
+        return 1
+    }
+    let cwd = std.sys.Fs.resolve(".")?
+    let target = if path == "" { cwd.clone() } else { input_path(cwd, path) }
+    let stat = std.sys.Fs.stat_follow_os(os_path(target))?
+    let dir = Directory.open(if stat.kind == .Dir { target.clone() } else { parent(target) })?
+    dir.hidden = config.hidden
+    dir.dirs_first = config.dirs_first
+    dir.sort = config.sort
+    dir.reverse = config.reverse
+    if stat.kind != .Dir && basename(target).starts_with(".") { dir.hidden = true }
+    let selected = if stat.kind == .Dir { "" } else { std.path.join(dir.path, basename(target)) }
+    dir.rebuild(selected)
+    if selected != "" && !dir.select(selected) { dir.scan_select = selected.clone() }
+    let app = App.new(move dir, move config)
+    defer app.close_scans()
+    app.load_state()
+    app.record_visit()
+    if !app.dir().scanning() { app.refresh_git() }
+    while !app.quit {
+        if !session(mut app) { return 1 }
+        if !app.launch.is_empty() {
+            let cmd = raw_command(app.launch, app.dir().path)?
+            try {
+                let exit = std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+                if !(exit is .Code { code: 0 }) { app.tell("Program exited: $exit") }
+            } catch { std.sys.IoError { kind, path } => app.tell("$kind $path") }
+            app.launch.clear()
+            try { app.dirs[app.panes[app.focus].dir].reload()? }
+            catch { std.sys.IoError { kind, path } => app.tell("$kind $path") }
+            app.refresh_git()
+        }
+    }
+    try { app.save_state()? } catch { std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bird: $kind $path") }
+    if app.quit_directory && cwd_file != "" { std.sys.Fs.write_os(os_path(cwd_file), std.bytes.Bytes.into_vec(std.path.OsPath.into_bytes(os_path(app.dir().path))))? }
+    0
+}
+
+fn session(mut app: App) -> bool needs { std.sys.Clock, UnixFiles, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    if !host.is_tty() {
+        std.sys.Stdio.eprintln("bird: cannot open terminal (${host.status()})")
+        let _ = host.close()
+        return false
+    }
+    defer { let _ = host.close() }
+    let size = host.size()
+    let cols = if size.ws_col == 0 { 80u16 } else { size.ws_col }
+    let rows = if size.ws_row == 0 { 24u16 } else { size.ws_row }
+    let caps = terminal.caps_from_env()
+    let screen = terminal.Screen.from_caps(caps, .Dark, cols, rows)
+    let bytes = [0u8; 4096]
+    let revision = 0u64
+    let scan_next = app.panes[app.focus].dir
+    let job: Option<Job> = .None
+    defer stop_job(move job)
+    while !app.quit && app.launch.is_empty() {
+        if app.async_cmd is .Some(cmd) {
+            let started: Option<Job> = try { .Some(spawn_job(cmd)?) } catch {
+                std.sys.IoError { kind, path } => { app.tell("$kind $path"); Option<Job>.None },
+            }
+            app.async_cmd = .None
+            stop_job(move job)
+            job = move started
+            app.process_live = job.is_some()
+        }
+        job = match move job {
+            .Some(active) => poll_job(move active, mut app),
+            .None => .None,
+        }
+        let scanning = false
+        let attempts = 0u64
+        while attempts < app.dirs.len() {
+            let index = scan_next % app.dirs.len()
+            scan_next = index + 1
+            attempts += 1
+            if app.dirs[index].scanning() {
+                try { app.dirs[index].scan_batch(128)? } catch { std.sys.IoError { kind, path } => app.tell("$kind $path") }
+                if !app.dirs[index].scanning() && index == app.panes[app.focus].dir { app.refresh_git() }
+                scanning = true
+                break
+            }
+        }
+        draw(mut screen, mut app, caps.color)
+        revision += 1
+        let count = screen.present(revision)
+        if !host.show(mut screen, count) { return false }
+        let next_poll = if scanning { std.perf.now_ns() + 10000000u64 }
+            else if job.is_some() { std.perf.now_ns() + 50000000u64 } else { 0 }
+        let n = host.read(screen.wait_deadline(next_poll), mut bytes)
+        if n < 0 { return false }
+        screen.keys_from_host(host)
+        while true {
+            let event = screen.read_event(bytes[0..n.to_u64()])
+            match event {
+                .None => break,
+                .Key { code, mods, kind, .. } => {
+                    if kind != terminal.KEY_RELEASE {
+                        try { app.key(code, mods)? } catch {
+                            std.sys.IoError { kind, path } => app.tell("$kind $path"),
+                            std.sys.Nonzero { output } => app.tell(output.stderr),
+                            regex.Refused { .. } => app.tell("Invalid regular expression"),
+                        }
+                    }
+                },
+                .Paste { span } => {
+                    let off = span.off.to_u64()
+                    let end = off + span.len.to_u64()
+                    let input = screen.rx.view_of()
+                    let value = try { std.text.from_utf8_slice(input[off..end])? }
+                        catch { std.Malformed {} => "" }
+                    app.paste(value)
+                },
+                _ => (),
+            }
+            if app.quit || !app.launch.is_empty() { break }
+        }
+    }
+    app.process_live = false
+    true
+}

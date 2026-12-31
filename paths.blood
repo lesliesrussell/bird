@@ -1,0 +1,144 @@
+namespace bird
+
+// NUL cannot occur in a POSIX pathname. A component starting with NUL stores
+// raw bytes as hexadecimal so it can safely be used as a buffer key and saved in JSON.
+pub fn encode_component(bytes: [u8]) -> str {
+    try { return std.text.from_utf8_slice(bytes)? } catch { std.Malformed {} => () }
+    let encoded = "\0"
+    let digits = "0123456789abcdef"
+    for byte in bytes {
+        let hi = byte.to_u64() / 16
+        let lo = byte.to_u64() % 16
+        encoded.push(digits[hi..hi + 1])
+        encoded.push(digits[lo..lo + 1])
+    }
+    encoded
+}
+
+fn hex_byte(byte: u8) -> u8 {
+    if byte < 97u8 { byte - 48u8 } else { byte - 87u8 }
+}
+
+fn is_encoded_component(part: str) -> bool {
+    if !part.starts_with("\0") || part.len() < 3 || part.len() % 2 != 1 { return false }
+    let i = 1u64
+    while i + 1 < part.len() {
+        let hi = part.byte(i)
+        let lo = part.byte(i + 1)
+        if !hex_digit(hi) || !hex_digit(lo) { return false }
+        let byte = hex_byte(hi) * 16u8 + hex_byte(lo)
+        if byte == 0u8 || byte == 47u8 { return false }
+        i += 2
+    }
+    let decoded = std.bytes.Bytes.new()
+    let j = 1u64
+    while j + 1 < part.len() {
+        decoded.push_byte(hex_byte(part.byte(j)) * 16u8 + hex_byte(part.byte(j + 1)))
+        j += 2
+    }
+    let text: Option<str> = try decoded.to_str()
+    text.is_none()
+}
+
+fn hex_digit(byte: u8) -> bool {
+    (byte >= 48u8 && byte <= 57u8) || (byte >= 97u8 && byte <= 102u8)
+}
+
+pub fn os_path(path: str) -> std.path.OsPath {
+    if !path.contains("\0") { return std.path.OsPath.from_str(path) }
+    let bytes = std.bytes.Bytes.new()
+    let i = 0u64
+    for part in path.split("/") {
+        if i != 0 { bytes.push_byte(47u8) }
+        i += 1
+        if !is_encoded_component(part) {
+            bytes.push_str(part)
+            continue
+        }
+        let j = 1u64
+        while j + 1 < part.len() {
+            bytes.push_byte(hex_byte(part.byte(j)) * 16u8 + hex_byte(part.byte(j + 1)))
+            j += 2
+        }
+    }
+    std.path.OsPath.from_owned_bytes(move bytes)
+}
+
+pub fn show_path(path: str) -> str {
+    if path.contains("\0") { return os_path(path).display_safe() }
+    path.clone()
+}
+
+pub fn resolve_path(path: str) -> str needs { std.sys.Fs, UnixFiles } fails { std.sys.IoError } {
+    if !path.contains("\0") {
+        try { return std.sys.Fs.resolve(path)? } catch {
+            std.sys.IoError { kind: .Invalid, .. } => (),
+            _ => ?,
+        }
+    }
+    let _ = std.sys.Fs.stat_follow_os(os_path(path))?
+    canonical_bytes(path)?
+}
+
+pub struct PathName { key: str, name: str, kind: std.sys.FileKind }
+
+pub fn list_paths(path: str) -> Vec<PathName> needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw = os_path(path)
+    try {
+        let fd = std.os.DirFd.open_dir_bytes(raw.view_of())?
+        defer fd.close_quiet()
+        let cursor = std.os.DirCursor.new()
+        let scratch = std.bytes.Bytes.new()
+        let items = Vec.new<PathName>()
+        while cursor.next(fd, mut scratch, 32768)? is .Some(item) {
+            let bytes = scratch.view_of()[item.name_off..item.name_off + item.name_len]
+            let key = encode_component(bytes)
+            let name = show_path(key)
+            let kind: std.sys.FileKind = match item.dtype {
+                4u8 => .Dir, 8u8 => .File, 10u8 => .Symlink, _ => .Other,
+            }
+            items.push(PathName { key: move key, name: move name, kind })
+        }
+        items
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, show_path(path)) }
+}
+
+pub fn remove_path(path: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let raw = os_path(path)
+    let stat = try { std.sys.Fs.stat_os(raw)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    if stat.kind != .Dir { std.sys.Fs.remove_os(raw)?; return }
+    let leaf = os_path(basename(path))
+    let base = os_path(parent(path))
+    try {
+        let fd = std.os.DirFd.open_dir_bytes(base.view_of())?
+        defer fd.close_quiet()
+        fd.remove_tree_at_bytes(leaf.view_of())?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, raw.display_safe()) }
+}
+
+
+pub fn encode_path(bytes: [u8]) -> str {
+    try { return std.text.from_utf8_slice(bytes)? } catch { std.Malformed {} => () }
+    let path = ""
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len {
+        if bytes[i] == 47u8 {
+            path.push(encode_component(bytes[start..i]))
+            path.push("/")
+            start = i + 1
+        }
+        i += 1
+    }
+    path.push(encode_component(bytes[start..i]))
+    path
+}
+
+pub fn append_filename_suffix(name: str, suffix: str) -> str {
+    let bytes = std.path.OsPath.into_bytes(os_path(name))
+    bytes.push_str(suffix)
+    encode_component(bytes.view_of())
+}
